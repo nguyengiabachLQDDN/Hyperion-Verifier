@@ -1,6 +1,8 @@
 """Bộ kiểm thử tự động toàn diện cho tất cả phân hệ và cơ chế bảo vệ phần cứng của HYPERION."""
 
 import ast
+import base64
+import copy
 import ctypes
 from ctypes import wintypes
 import json
@@ -18,12 +20,18 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from hyperion.analysis.abstract_interp import run_abstract_interpretation
+from hyperion.analysis.octagon import analyze_octagon_source
+from hyperion.arena import ArenaEngine
 from hyperion.autofix import synthesize_verified_patch
 from hyperion.config import RunConfig, SafetyConfig
 from hyperion.corpus.generator import generate_procedural_corpus, load_self_host_corpus
+from hyperion.equivalence.cross_lang import prove_cross_language_equivalence
 from hyperion.equivalence.prover import prove_equivalence
+from hyperion.frontends.c_lifter import lift_c_source
 from hyperion.frontends.python_lifter import lift_python_source
 from hyperion.frontends.ts_dsl_parser import parse_ts_dsl_source
+from hyperion.frontends.wasm_lifter import build_demo_wasm_modules, inspect_wasm_bytes
+from hyperion.fuzzer import run_concolic_fuzz
 from hyperion.gitdiff.verifier import install_pre_commit_hook, verify_git_diff
 from hyperion.hardware.telemetry import (
     HardwareMonitor,
@@ -35,16 +43,18 @@ from hyperion.ir.cfg import compute_cfg_analysis
 from hyperion.ir.optimizer import optimize_function_ssa
 from hyperion.mutation.engine import kill_surviving_mutants, run_mutation_testing
 from hyperion.orchestrator.coordinator import HyperionOrchestrator
+from hyperion.pcp import build_pcp_bundle, verify_pcp_bundle
 from hyperion.security import build_sarif_report, scan_project_security
 from hyperion.server.app import create_server
 from hyperion.solver.dpll_smt import DPLLTSolver, SymBinOp, SymConst, SymVar
+from hyperion.solver.tracer import trace_solver_and_ir
 from hyperion.storage.db import LeaderboardDB
 from hyperion.symbolic.engine import replay_function_trace, run_symbolic_execution
 from hyperion.testgen.generator import generate_unit_tests
 
 
 def test_hardware_and_safety_governor() -> None:
-    print("[1/10] Kiểm tra Telemetry phần cứng, chữ ký HANDLE 64-bit & SafetyGovernor...")
+    print("[1/14] Kiểm tra Telemetry phần cứng, chữ ký HANDLE 64-bit & SafetyGovernor...")
     assert set_worker_low_priority() is True
     bindings = get_win32_bindings()
     if os.name == "nt":
@@ -75,7 +85,7 @@ def test_hardware_and_safety_governor() -> None:
 
 
 def test_polyglot_frontends_cfg_and_optimizer() -> None:
-    print("[2/10] Kiểm tra Frontend đa ngôn ngữ (Python + TS/DSL), Unified SSA IR, CFG & Optimizer...")
+    print("[2/14] Kiểm tra Frontend đa ngôn ngữ (Python + TS/DSL), Unified SSA IR, CFG & Optimizer...")
     py_src = """
 def sample_py(x, user_input):
     arr = [1, 2, 3]
@@ -129,7 +139,7 @@ export function sampleTs(a: number, b: number, untrustedPayload: number): number
 
 
 def test_smt_symbolic_dead_branches_and_trace() -> None:
-    print("[3/10] Kiểm tra DPLL(T) SMT, Nhánh Code Chết UNSAT & Trace Replay...")
+    print("[3/14] Kiểm tra DPLL(T) SMT, Nhánh Code Chết UNSAT & Trace Replay...")
     solver = DPLLTSolver(default_lo=-100, default_hi=100)
     x, y = SymVar("x"), SymVar("y")
     sat_res = solver.solve([
@@ -181,7 +191,7 @@ def vuln_div_and_oob(k, user_input):
 
 
 def test_testgen_equivalence_and_mutant_killer() -> None:
-    print("[4/10] Kiểm tra Sinh Unit Test (pytest/vitest/jest), Kiểm chứng Tương đương & Diệt Mutant...")
+    print("[4/14] Kiểm tra Sinh Unit Test (pytest/vitest/jest), Kiểm chứng Tương đương & Diệt Mutant...")
     src_gate = "def gate(x):\n    if x > 10:\n        return 100\n    return 0\n"
     fn_gate = lift_python_source(src_gate).functions[0]
     optimize_function_ssa(fn_gate)
@@ -214,7 +224,7 @@ def test_testgen_equivalence_and_mutant_killer() -> None:
 
 
 def test_in_memory_mutation_engine() -> None:
-    print("[5/10] Kiểm tra Động cơ Đột biến trên RAM & IRInterpreter...")
+    print("[5/14] Kiểm tra Động cơ Đột biến trên RAM & IRInterpreter...")
     src = """
 def arith_kernel(a, b):
     if a > b:
@@ -231,7 +241,7 @@ def arith_kernel(a, b):
 
 
 def test_corpus_and_multiprocessing_orchestrator() -> None:
-    print("[6/10] Kiểm tra 3 Nguồn Corpus, Điều phối Đa nhân & Bảng xếp hạng SQLite...")
+    print("[6/14] Kiểm tra 3 Nguồn Corpus, Điều phối Đa nhân & Bảng xếp hạng SQLite...")
     assert len(load_self_host_corpus(max_files=10)) >= 3
     assert len(generate_procedural_corpus(scale_factor=2, seed=42)) >= 6
 
@@ -257,7 +267,7 @@ def test_corpus_and_multiprocessing_orchestrator() -> None:
 
 
 def test_http_server_and_all_new_apis() -> None:
-    print("[7/10] Kiểm tra Máy chủ HTTP REST API & Streamable HTTP /mcp...")
+    print("[7/14] Kiểm tra Máy chủ HTTP REST API & Streamable HTTP /mcp...")
     srv, port = create_server(host="127.0.0.1", preferred_port=18765)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -329,7 +339,7 @@ def test_http_server_and_all_new_apis() -> None:
 
         mcp_tools = post_json("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tool_names = {t["name"] for t in mcp_tools["result"]["tools"]}
-        assert len(tool_names) == 9 and {"hyperion_verify_git_diff", "hyperion_auto_patch", "hyperion_scan_sarif"}.issubset(tool_names)
+        assert len(tool_names) == 14 and {"hyperion_verify_git_diff", "hyperion_auto_patch", "hyperion_scan_sarif", "hyperion_arena_action"}.issubset(tool_names)
 
         mcp_call = post_json("/mcp", {
             "jsonrpc": "2.0",
@@ -355,7 +365,7 @@ def test_http_server_and_all_new_apis() -> None:
 
 
 def test_mcp_stdio_and_semantic_git_diff() -> None:
-    print("[8/10] Kiểm tra Semantic Git Diff (Smart/Strict Gate), Pre-Commit Hook & MCP Stdio...")
+    print("[8/14] Kiểm tra Semantic Git Diff (Smart/Strict Gate), Pre-Commit Hook & MCP Stdio...")
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
 
@@ -448,7 +458,7 @@ def test_mcp_stdio_and_semantic_git_diff() -> None:
             lines = [json.loads(ln) for ln in raw_out.splitlines() if ln.strip()]
             assert len(lines) == 4, f"Expected 4 JSON-RPC replies (excluding notification), got {len(lines)}"
             assert lines[0]["result"]["serverInfo"]["name"] == "hyperion-verifier"
-            assert len(lines[1]["result"]["tools"]) == 9
+            assert len(lines[1]["result"]["tools"]) == 14
             assert lines[2]["result"]["structuredContent"]["passed"] is False
             assert lines[2]["result"]["structuredContent"]["totals"]["critical_bugs"] >= 1
             assert "hyperion-verifier" in lines[3]["result"]["contents"][0]["text"]
@@ -459,7 +469,7 @@ def test_mcp_stdio_and_semantic_git_diff() -> None:
 
 
 def test_cegis_verified_auto_patch() -> None:
-    print("[9/10] Kiểm tra CEGIS Verified Auto-Patch (Python & TypeScript) + CLI --auto-patch...")
+    print("[9/14] Kiểm tra CEGIS Verified Auto-Patch (Python & TypeScript) + CLI --auto-patch...")
     cases = [
         (
             "py_div",
@@ -550,7 +560,7 @@ def test_cegis_verified_auto_patch() -> None:
 
 
 def test_interprocedural_security_sarif_rest_mcp() -> None:
-    print("[10/10] Kiểm tra Inter-Procedural Taint, SARIF 2.1.0, REST API, MCP 9 tools & Prompt...")
+    print("[10/14] Kiểm tra Inter-Procedural Taint, SARIF 2.1.0, REST API, MCP 14 tools & Prompt...")
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
         (repo / "db.py").write_text(
@@ -689,7 +699,7 @@ def test_interprocedural_security_sarif_rest_mcp() -> None:
 
             mcp_tools = post_json("/mcp", {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
             tool_names = {tool["name"] for tool in mcp_tools["result"]["tools"]}
-            assert len(tool_names) == 9, f"Expected 9 MCP tools, got {len(tool_names)}: {tool_names}"
+            assert len(tool_names) == 14, f"Expected 14 MCP tools, got {len(tool_names)}: {tool_names}"
             assert {"hyperion_auto_patch", "hyperion_scan_sarif"}.issubset(tool_names)
 
             mcp_prompts = post_json("/mcp", {"jsonrpc": "2.0", "id": 11, "method": "prompts/list", "params": {}})
@@ -737,7 +747,419 @@ def test_interprocedural_security_sarif_rest_mcp() -> None:
         sarif_cli = json.loads(sarif_out.read_text(encoding="utf-8"))
         assert sarif_cli["version"] == "2.1.0"
         assert len(sarif_cli["runs"][0]["results"]) >= 1
-    print("   PASS: Taint liên hàm 3 bước, chu trình, lọc sanitizer, SARIF 2.1.0, REST, MCP 9 tools & CLI đạt chuẩn.")
+    print("   PASS: Taint liên hàm 3 bước, chu trình, lọc sanitizer, SARIF 2.1.0, REST, MCP 14 tools & CLI đạt chuẩn.")
+
+
+def test_octagon_concolic_and_solver_tracer() -> None:
+    print("[11/14] Kiểm tra Octagon DBM, Concolic Hybrid Fuzzer & Time-Travel DPLL(T) Tracer...")
+    oct_src = """
+def sum_four(arr_seed):
+    arr = [10, 20, 30, 40]
+    total = 0
+    for i in range(4):
+        total = total + arr[i]
+    return total + arr_seed
+"""
+    oct_res = analyze_octagon_source(oct_src, language="python")
+    assert oct_res["ok"] is True, f"Octagon failed: {oct_res}"
+    assert len(oct_res["proven_safe_accesses"]) >= 1, f"Expected proven_safe_accesses: {oct_res}"
+    cmp_info = oct_res["interval_vs_octagon"]
+    assert cmp_info["octagon_proven_safe"] >= 1, f"Expected octagon_proven_safe >= 1: {cmp_info}"
+    assert cmp_info["false_positives_eliminated"] >= 1, f"Expected false_positives_eliminated >= 1: {cmp_info}"
+
+    fuzz_src = """
+def magic_crash(x, y):
+    if x > 0 and y > 0 and x * 7 + y == 91:
+        return 100 // (x - 12)
+    return x + y
+"""
+    fuzz_res = run_concolic_fuzz(fuzz_src, language="python", max_iterations=120, smt_budget=32, seed=42)
+    assert fuzz_res["ok"] is True, f"Concolic fuzz failed: {fuzz_res}"
+    assert fuzz_res["smt_solved"] >= 1, f"Expected DPLL(T) to solve magic guard: {fuzz_res}"
+    assert fuzz_res["coverage_pct"] >= 80.0, f"Expected high coverage, got {fuzz_res['coverage_pct']}"
+    assert len(fuzz_res["crashes"]) >= 1, f"Expected at least 1 discovered defect: {fuzz_res}"
+    assert any(
+        c["inputs"].get("x", 0) * 7 + c["inputs"].get("y", 0) == 91
+        for c in fuzz_res["crashes"]
+        if isinstance(c.get("inputs"), dict)
+    ), f"Expected crash vector satisfying x*7+y==91, got {fuzz_res['crashes']}"
+    assert fuzz_res["coverage_curve"]
+
+    trace_src = """
+def check_bj(a, b):
+    if a > 10:
+        if b < 5 and a < 3:
+            return -1
+        return a + b
+    return a - b
+"""
+    tr_res = trace_solver_and_ir(trace_src, language="python", max_paths=32)
+    assert tr_res["ok"] is True, f"Tracer failed: {tr_res}"
+    assert len(tr_res["solver_steps"]) >= 5, f"Expected rich solver_steps, got {len(tr_res['solver_steps'])}"
+    assert len(tr_res["ir_timeline"]) >= 2, f"Expected non-empty ir_timeline, got {len(tr_res['ir_timeline'])}"
+    phases = {s.get("phase") for s in tr_res["solver_steps"]}
+    assert "DECISION" in phases or "QUERY_START" in phases, f"Unexpected solver phases: {phases}"
+    print(
+        f"   PASS: Octagon loại {cmp_info['false_positives_eliminated']} báo giả, "
+        f"Concolic đạt {fuzz_res['coverage_pct']}% & bắt {len(fuzz_res['crashes'])} lỗi, "
+        f"Tracer ghi {len(tr_res['solver_steps'])} bước DPLL(T)."
+    )
+
+
+def test_wasm_c_lifters_and_cross_lang_equiv() -> None:
+    print("[12/14] Kiểm tra WASM Binary Lifter, C-Subset Lifter & Tương đương đa ngôn ngữ...")
+    demos = build_demo_wasm_modules()
+    assert {"safe_clamp_add", "mem_oob_and_div", "i32_wrap_calc"}.issubset(demos.keys())
+
+    oob_bytes = base64.b64decode(demos["mem_oob_and_div"]["wasm_base64"])
+    assert oob_bytes[:4] == b"\x00asm"
+    insp = inspect_wasm_bytes(oob_bytes, module_name="mem_oob_and_div")
+    assert insp["ok"] is True, f"WASM inspect failed: {insp}"
+    assert insp["wasm_version"] == 1
+    assert insp["sections"], "Expected decoded WASM sections"
+    export_names = {e["name"] if isinstance(e, dict) else e for e in insp["exports"]}
+    assert "mem_oob_and_div" in export_names, f"Expected export mem_oob_and_div, got {insp['exports']}"
+    assert insp["memory_pages"] >= 1
+    assert insp["total_bugs"] >= 1, f"Expected defects in mem_oob_and_div: {insp}"
+    wasm_bug_kinds = {
+        ce.get("kind")
+        for fn_info in insp["functions"]
+        for ce in fn_info.get("counterexamples", [])
+    }
+    assert {"BUFFER_OOB", "DIV_BY_ZERO"}.issubset(wasm_bug_kinds), f"Expected OOB & DIV_BY_ZERO, got {wasm_bug_kinds}"
+
+    c_src = """
+int audit_c(int idx, int user_input) {
+    int buf[4] = {10, 20, 30, 40};
+    int acc = 0;
+    if (idx < 0) {
+        sql_exec(user_input);
+    }
+    for (int i = 0; i < 4; i += 1) {
+        acc += buf[i];
+    }
+    return acc + idx;
+}
+"""
+    c_mod = lift_c_source(c_src, "test_c", "<mem>.c")
+    assert not c_mod.parse_errors, f"C lifter parse errors: {c_mod.parse_errors}"
+    assert len(c_mod.functions) == 1
+    c_fn = c_mod.functions[0]
+    assert c_fn.source_lang == "c"
+    c_cfg = compute_cfg_analysis(c_fn)
+    assert len(c_cfg.natural_loops) >= 1, "Expected natural loop in C function"
+    c_sym = run_symbolic_execution(c_fn, max_paths=48)
+    assert any(ce.kind == "TAINT_REACHABLE" for ce in c_sym.counterexamples), "Expected taint sink in C lifter"
+
+    # Python == C bounded safe -> EQUIVALENT
+    eq_py_c = prove_cross_language_equivalence(
+        "def clamp_add(a, b):\n"
+        "    if a < 0:\n        a = 0\n"
+        "    if a > 100:\n        a = 100\n"
+        "    if b < 0:\n        b = 0\n"
+        "    if b > 100:\n        b = 100\n"
+        "    return a + b\n",
+        "int clamp_add(int a, int b) {\n"
+        "    if (a < 0) { a = 0; }\n"
+        "    if (a > 100) { a = 100; }\n"
+        "    if (b < 0) { b = 0; }\n"
+        "    if (b > 100) { b = 100; }\n"
+        "    return a + b;\n"
+        "}\n",
+        old_lang="python",
+        new_lang="c",
+    )
+    assert eq_py_c["equivalent"] is True and eq_py_c["status"] == "EQUIVALENT", f"Py==C failed: {eq_py_c}"
+
+    # Python vs C -> I32_OVERFLOW
+    eq_ovf = prove_cross_language_equivalence(
+        "def add_fn(a, b):\n    return a + b\n",
+        "int add_fn(int a, int b) { return a + b; }\n",
+        old_lang="python",
+        new_lang="c",
+    )
+    assert eq_ovf["equivalent"] is False and eq_ovf["status"] == "NON_EQUIVALENT"
+    assert eq_ovf["divergence_kind"] == "I32_OVERFLOW", f"Expected I32_OVERFLOW: {eq_ovf}"
+    assert eq_ovf["counterexample"] is not None
+
+    # Python vs C -> NEG_DIV_SEMANTICS
+    eq_div = prove_cross_language_equivalence(
+        "def div_fn(a, b):\n    if b == 0:\n        return 0\n    return a // b\n",
+        "int div_fn(int a, int b) { if (b == 0) { return 0; } return a / b; }\n",
+        old_lang="python",
+        new_lang="c",
+    )
+    assert eq_div["equivalent"] is False and eq_div["status"] == "NON_EQUIVALENT"
+    assert eq_div["divergence_kind"] == "NEG_DIV_SEMANTICS", f"Expected NEG_DIV_SEMANTICS: {eq_div}"
+    assert eq_div["counterexample"] is not None
+
+    # Python == WASM safe_clamp_add
+    eq_py_wasm = prove_cross_language_equivalence(
+        demos["safe_clamp_add"]["reference_python"],
+        "demo:safe_clamp_add",
+        old_lang="python",
+        new_lang="wasm",
+    )
+    assert eq_py_wasm["equivalent"] is True and eq_py_wasm["status"] == "EQUIVALENT", f"Py==WASM failed: {eq_py_wasm}"
+
+    # Python vs WASM i32_wrap_calc -> NON_EQUIVALENT
+    eq_wasm_div = prove_cross_language_equivalence(
+        demos["i32_wrap_calc"]["reference_python"],
+        "demo:i32_wrap_calc",
+        old_lang="python",
+        new_lang="wasm",
+    )
+    assert eq_wasm_div["equivalent"] is False and eq_wasm_div["divergence_kind"] in ("I32_OVERFLOW", "NEG_DIV_SEMANTICS"), (
+        f"Expected WASM divergence: {eq_wasm_div}"
+    )
+    print(
+        f"   PASS: WASM (bắt {wasm_bug_kinds}), C-subset (loop+array+sink), "
+        f"và Cross-Equiv (EQUIVALENT / I32_OVERFLOW / NEG_DIV_SEMANTICS / Py<->WASM) đạt chuẩn."
+    )
+
+
+def test_pcp_bundle_poc_and_tamper_detection() -> None:
+    print("[13/14] Kiểm tra Gói chứng chỉ PCP SHA-256, PoC thực thi & Chống giả mạo...")
+    src = "def safe_ratio(a, b):\n    return a // b\n"
+    bundle = build_pcp_bundle(src, language="python")
+    assert bundle["ok"] is True, f"build_pcp_bundle failed: {bundle}"
+    assert bundle["status"] == "VERIFIED_PCP", f"Expected VERIFIED_PCP, got {bundle['status']}"
+    assert bundle["schema_version"] == "hyperion.pcp/1.0"
+
+    expected_hashes = (
+        "source_sha256",
+        "patched_sha256",
+        "diff_sha256",
+        "proof_payload_sha256",
+        "bundle_sha256",
+    )
+    hashes = bundle["hashes"]
+    assert set(expected_hashes).issubset(hashes.keys())
+    for k in expected_hashes:
+        val = hashes[k]
+        assert isinstance(val, str) and len(val) == 64 and all(ch in "0123456789abcdef" for ch in val), (
+            f"Invalid SHA-256 hash for {k}: {val!r}"
+        )
+
+    assert len(bundle["pocs"]) >= 1, "Expected at least 1 executable PoC"
+    with tempfile.TemporaryDirectory() as tmp:
+        poc_path = Path(tmp) / bundle["pocs"][0]["filename"]
+        poc_path.write_text(bundle["pocs"][0]["poc_code"], encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(poc_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"PoC exited {proc.returncode}: {proc.stderr} | {proc.stdout}"
+        assert "[HYPERION PoC] REPRODUCED" in proc.stdout, f"Unexpected PoC stdout: {proc.stdout}"
+
+    v_ok = verify_pcp_bundle(bundle)
+    assert v_ok["ok"] is True and v_ok["valid"] is True, f"Expected valid PCP bundle: {v_ok}"
+    assert v_ok["tampered_fields"] == []
+    assert v_ok["reverify_bugs_after"] == 0
+
+    tampered_code = copy.deepcopy(bundle)
+    tampered_code["patched_code"] = tampered_code["patched_code"] + "\n# tampered\n"
+    v_bad_code = verify_pcp_bundle(tampered_code)
+    assert v_bad_code["valid"] is False and len(v_bad_code["tampered_fields"]) >= 1, (
+        f"Expected tampered patched_code failure: {v_bad_code}"
+    )
+
+    tampered_proof = copy.deepcopy(bundle)
+    tampered_proof["proof"]["smt_queries"] = int(tampered_proof["proof"].get("smt_queries", 0)) + 99
+    v_bad_proof = verify_pcp_bundle(tampered_proof)
+    assert v_bad_proof["valid"] is False and len(v_bad_proof["tampered_fields"]) >= 1, (
+        f"Expected tampered proof failure: {v_bad_proof}"
+    )
+    print("   PASS: PCP SHA-256 (5 mã băm), subprocess PoC exit 0 & chống giả mạo đạt chuẩn.")
+
+
+def test_arena_ultra_rest_mcp14_and_cli() -> None:
+    print("[14/14] Kiểm tra Đấu trường Arena SQLite, REST Ultra, MCP 14 tools & 6 cờ CLI mới...")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        arena = ArenaEngine(db_path=tmp_dir / "arena_test.sqlite3")
+        buggy_py = "def div_check(a, b):\n    return a // b\n"
+        created = arena.create_match("Test Red vs Blue", buggy_py, language="python")
+        assert created["ok"] is True, f"create_match failed: {created}"
+        mid = int(created["match"]["id"])
+
+        atk = arena.submit_red_attack(mid, agent="Red-Test")
+        assert atk["ok"] is True, f"submit_red_attack failed: {atk}"
+        defn = arena.submit_blue_defense(mid, agent="Blue-Test")
+        assert defn["ok"] is True, f"submit_blue_defense failed: {defn}"
+        rnd = arena.run_auto_round(mid)
+        assert rnd["ok"] is True, f"run_auto_round failed: {rnd}"
+        lb = arena.get_leaderboard()
+        assert len(lb) >= 2, f"Expected Arena leaderboard entries, got {lb}"
+
+        srv, port = create_server(host="127.0.0.1", preferred_port=18767)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+
+            def get_json(path: str) -> dict:
+                with urllib.request.urlopen(f"{base}{path}", timeout=20) as r:
+                    assert r.status == 200
+                    return json.loads(r.read().decode("utf-8"))
+
+            def post_json(path: str, payload: dict) -> dict:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    assert r.status == 200
+                    return json.loads(r.read().decode("utf-8"))
+
+            demos = get_json("/api/wasm-demos")
+            assert "mem_oob_and_div" in demos
+
+            oct_http = post_json("/api/octagon", {
+                "language": "python",
+                "code": "def f(x):\n    arr = [1, 2, 3, 4]\n    s = 0\n    for i in range(4):\n        s = s + arr[i]\n    return s + x\n",
+            })
+            assert oct_http["ok"] is True and oct_http["interval_vs_octagon"]["false_positives_eliminated"] >= 1
+
+            fuzz_http = post_json("/api/concolic-fuzz", {
+                "language": "python",
+                "code": "def g(x, y):\n    if x * 7 + y == 91:\n        return 10 // (x - 13)\n    return x\n",
+                "max_iterations": 80,
+                "smt_budget": 24,
+            })
+            assert fuzz_http["ok"] is True and fuzz_http["smt_solved"] >= 1
+
+            tr_http = post_json("/api/solver-trace", {
+                "language": "python",
+                "code": "def h(a):\n    if a > 5 and a < 1:\n        return -1\n    return a\n",
+            })
+            assert tr_http["ok"] is True and tr_http["solver_steps"] and tr_http["ir_timeline"]
+
+            wasm_http = post_json("/api/wasm-inspect", {"demo_name": "mem_oob_and_div"})
+            assert wasm_http["ok"] is True and wasm_http["total_bugs"] >= 1
+
+            ceq_http = post_json("/api/cross-equiv", {
+                "old_lang": "python",
+                "new_lang": "c",
+                "old_code": "def f(a, b):\n    return a + b\n",
+                "new_code": "int f(int a, int b) { return a + b; }\n",
+            })
+            assert ceq_http["ok"] is True and ceq_http["divergence_kind"] == "I32_OVERFLOW"
+
+            pcp_http = post_json("/api/pcp/build", {"language": "python", "code": buggy_py})
+            assert pcp_http["status"] == "VERIFIED_PCP"
+            vpcp_http = post_json("/api/pcp/verify", {"bundle": pcp_http})
+            assert vpcp_http["valid"] is True
+
+            ac = post_json("/api/arena/create", {"title": "HTTP Match", "code": buggy_py, "language": "python"})
+            assert ac["ok"] is True
+            http_mid = int(ac["match"]["id"])
+            ar = post_json("/api/arena/auto-round", {"match_id": http_mid})
+            assert ar["ok"] is True
+            assert get_json("/api/arena/matches")["matches"]
+            assert get_json("/api/arena/leaderboard")["leaderboard"]
+
+            mcp_tools = post_json("/mcp", {"jsonrpc": "2.0", "id": 100, "method": "tools/list", "params": {}})
+            tool_names = {tool["name"] for tool in mcp_tools["result"]["tools"]}
+            assert len(tool_names) == 14, f"Expected 14 MCP tools, got {len(tool_names)}: {tool_names}"
+            assert {
+                "hyperion_concolic_fuzz",
+                "hyperion_octagon_analyze",
+                "hyperion_cross_lang_equiv",
+                "hyperion_build_pcp",
+                "hyperion_arena_action",
+            }.issubset(tool_names)
+
+            mcp_prompts = post_json("/mcp", {"jsonrpc": "2.0", "id": 101, "method": "prompts/list", "params": {}})
+            prompt_names = {p["name"] for p in mcp_prompts["result"]["prompts"]}
+            assert "ultra_red_blue_audit" in prompt_names, f"Missing ultra_red_blue_audit prompt: {prompt_names}"
+
+            call_oct = post_json("/mcp", {
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "hyperion_octagon_analyze",
+                    "arguments": {
+                        "language": "python",
+                        "code": "def f(x):\n    arr = [1, 2, 3, 4]\n    s = 0\n    for i in range(4):\n        s = s + arr[i]\n    return s + x\n",
+                    },
+                },
+            })
+            assert call_oct["result"]["isError"] is False
+            assert call_oct["result"]["structuredContent"]["interval_vs_octagon"]["octagon_proven_safe"] >= 1
+
+            call_pcp = post_json("/mcp", {
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "hyperion_build_pcp",
+                    "arguments": {"action": "build", "language": "python", "code": buggy_py},
+                },
+            })
+            assert call_pcp["result"]["isError"] is False
+            assert call_pcp["result"]["structuredContent"]["status"] == "VERIFIED_PCP"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # CLI checks for all 6 new flags
+        oct_file = tmp_dir / "oct.py"
+        oct_file.write_text(
+            "def sum_four(x):\n    arr = [1, 2, 3, 4]\n    s = 0\n    for i in range(4):\n        s = s + arr[i]\n    return s + x\n",
+            encoding="utf-8",
+        )
+        fuzz_file = tmp_dir / "fuzz.py"
+        fuzz_file.write_text(
+            "def magic(x, y):\n    if x * 7 + y == 91:\n        return 100 // (x - 13)\n    return x\n",
+            encoding="utf-8",
+        )
+        py_ovf = tmp_dir / "ovf.py"
+        py_ovf.write_text("def add_fn(a, b):\n    return a + b\n", encoding="utf-8")
+        c_ovf = tmp_dir / "ovf.c"
+        c_ovf.write_text("int add_fn(int a, int b) { return a + b; }\n", encoding="utf-8")
+        bug_file = tmp_dir / "bug.py"
+        bug_file.write_text(buggy_py, encoding="utf-8")
+        pcp_out = tmp_dir / "bundle.pcp.json"
+
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        def run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, str(ROOT / "main.py"), *cli_args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                timeout=30,
+            )
+
+        r_oct = run_cli("--octagon", str(oct_file), "--json")
+        assert r_oct.returncode == 0 and json.loads(r_oct.stdout)["ok"] is True, r_oct.stderr
+
+        r_fuzz = run_cli("--concolic-fuzz", str(fuzz_file), "--iterations", "80", "--smt-budget", "24", "--json")
+        assert r_fuzz.returncode == 0 and json.loads(r_fuzz.stdout)["smt_solved"] >= 1, r_fuzz.stderr
+
+        r_wasm = run_cli("--inspect-wasm", "demo:mem_oob_and_div", "--json")
+        assert r_wasm.returncode == 0 and json.loads(r_wasm.stdout)["total_bugs"] >= 1, r_wasm.stderr
+
+        r_ceq = run_cli("--cross-equiv", str(py_ovf), str(c_ovf), "--json")
+        assert r_ceq.returncode == 0 and json.loads(r_ceq.stdout)["divergence_kind"] == "I32_OVERFLOW", r_ceq.stderr
+
+        r_bpcp = run_cli("--build-pcp", str(bug_file), "--pcp-out", str(pcp_out), "--json")
+        assert r_bpcp.returncode == 0 and pcp_out.exists(), r_bpcp.stderr
+        assert json.loads(r_bpcp.stdout)["status"] == "VERIFIED_PCP"
+
+        r_vpcp = run_cli("--verify-pcp", str(pcp_out), "--json")
+        assert r_vpcp.returncode == 0 and json.loads(r_vpcp.stdout)["valid"] is True, r_vpcp.stderr
+    print("   PASS: Arena SQLite, toàn bộ endpoint ULTRA, MCP 14 tools + prompt & 6 cờ CLI đạt chuẩn.")
 
 
 def main() -> int:
@@ -752,8 +1174,12 @@ def main() -> int:
     test_mcp_stdio_and_semantic_git_diff()
     test_cegis_verified_auto_patch()
     test_interprocedural_security_sarif_rest_mcp()
+    test_octagon_concolic_and_solver_tracer()
+    test_wasm_c_lifters_and_cross_lang_equiv()
+    test_pcp_bundle_poc_and_tamper_detection()
+    test_arena_ultra_rest_mcp14_and_cli()
     dt = time.perf_counter() - t0
-    print(f"\nHOÀN TẤT: TOÀN BỘ 10 BỘ KIỂM THỬ HYPERION ĐẠT CHUẨN trong {dt:.2f} giây.")
+    print(f"\nHOÀN TẤT: TOÀN BỘ 14 BỘ KIỂM THỬ HYPERION ĐẠT CHUẨN trong {dt:.2f} giây.")
     return 0
 
 

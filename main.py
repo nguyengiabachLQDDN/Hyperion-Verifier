@@ -10,11 +10,20 @@ from typing import Any, Dict, List, Optional
 import webbrowser
 
 from hyperion.analysis.abstract_interp import run_abstract_interpretation
+from hyperion.analysis.octagon import analyze_octagon_source
 from hyperion.autofix import synthesize_verified_patch
 from hyperion.config import RunConfig, SafetyConfig
+from hyperion.equivalence.cross_lang import prove_cross_language_equivalence
 from hyperion.equivalence.prover import prove_equivalence
+from hyperion.frontends.c_lifter import lift_c_source
 from hyperion.frontends.python_lifter import lift_python_source
 from hyperion.frontends.ts_dsl_parser import parse_ts_dsl_source
+from hyperion.frontends.wasm_lifter import (
+    build_demo_wasm_modules,
+    inspect_wasm_bytes,
+    lift_wasm_bytes,
+)
+from hyperion.fuzzer import run_concolic_fuzz
 from hyperion.gitdiff.verifier import install_pre_commit_hook, verify_git_diff
 from hyperion.hardware.telemetry import set_worker_low_priority
 from hyperion.ir.cfg import compute_cfg_analysis
@@ -23,6 +32,7 @@ from hyperion.ir.ssa import IRModule
 from hyperion.mcp.server import generate_mcp_config, run_stdio_server
 from hyperion.mutation.engine import IRInterpreter, kill_surviving_mutants
 from hyperion.orchestrator.coordinator import HyperionOrchestrator
+from hyperion.pcp import build_pcp_bundle, verify_pcp_bundle
 from hyperion.security import build_sarif_report, scan_project_security
 from hyperion.server.app import _append_killer_witness_tests, create_server
 from hyperion.symbolic.engine import replay_function_trace, run_symbolic_execution
@@ -44,6 +54,10 @@ def _detect_lang(file_path: Path, explicit_lang: str) -> str:
     ext = file_path.suffix.lower()
     if ext in (".ts", ".tsx", ".js", ".jsx"):
         return "typescript"
+    if ext in (".c", ".h"):
+        return "c"
+    if ext == ".wasm":
+        return "wasm"
     return "python"
 
 
@@ -62,6 +76,10 @@ def _read_source_or_exit(raw_path: str) -> tuple[Path, str]:
 def _lift_file(path: Path, code: str, lang: str) -> IRModule:
     if lang == "typescript":
         return parse_ts_dsl_source(code, module_name=path.stem, source_file=str(path))
+    if lang == "c":
+        return lift_c_source(code, module_name=path.stem, source_file=str(path))
+    if lang == "wasm":
+        return lift_wasm_bytes(path.read_bytes(), module_name=path.stem, source_file=str(path))
     return lift_python_source(code, module_name=path.stem, source_file=str(path))
 
 
@@ -390,6 +408,167 @@ def run_scan_security_cli(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+def run_concolic_fuzz_cli(args: argparse.Namespace) -> int:
+    path, code = _read_source_or_exit(args.concolic_fuzz)
+    lang = _detect_lang(path, args.lang)
+    res = run_concolic_fuzz(
+        code,
+        language=lang,
+        fn_name=args.fn or None,
+        max_iterations=max(1, int(args.iterations)),
+        smt_budget=max(0, int(args.smt_budget)),
+    )
+    if args.json_out:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    print("=== KẾT QUẢ CONCOLIC HYBRID FUZZING (HYPERION ULTRA) ===")
+    print(f"Tệp / Hàm         : {path.name} :: {res.get('function') or '<none>'}")
+    print(f"Độ phủ cạnh CFG   : {res.get('covered_edges', 0)}/{res.get('total_edges', 0)} ({res.get('coverage_pct', 0)}%)")
+    print(f"Truy vấn SMT      : {res.get('smt_queries', 0)} (giải thành công: {res.get('smt_solved', 0)})")
+    print(f"Lỗi phát hiện     : {len(res.get('crashes', []))}")
+    for c in res.get("crashes", [])[:10]:
+        print(f"  - [{c.get('kind')}] Dòng {c.get('line', 0)}: đầu vào {c.get('inputs', {})} ({c.get('error', '')})")
+    print(f"Tóm tắt           : {res.get('summary', '')}")
+    return 0 if res.get("ok") else 1
+
+
+def run_octagon_cli(args: argparse.Namespace) -> int:
+    path, code = _read_source_or_exit(args.octagon)
+    lang = _detect_lang(path, args.lang)
+    res = analyze_octagon_source(code, language=lang, fn_name=args.fn or None)
+    if args.json_out:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    cmp_info = res.get("interval_vs_octagon", {})
+    print("=== KẾT QUẢ PHÂN TÍCH QUAN HỆ OCTAGON DBM (HYPERION ULTRA) ===")
+    print(f"Tệp / Hàm         : {path.name} :: {res.get('function') or '<none>'}")
+    print(f"Bất biến tìm được : {len(res.get('invariants', []))}")
+    print(
+        f"So với miền khoảng: cảnh báo gốc={cmp_info.get('interval_oob_alerts', 0)} | "
+        f"chứng minh an toàn={cmp_info.get('octagon_proven_safe', 0)} | "
+        f"loại bỏ báo giả={cmp_info.get('false_positives_eliminated', 0)}"
+    )
+    for inv in res.get("invariants", [])[:20]:
+        print(f"  - {inv}")
+    print(f"Tóm tắt           : {res.get('summary', '')}")
+    return 0 if res.get("ok") else 1
+
+
+def run_inspect_wasm_cli(args: argparse.Namespace) -> int:
+    import base64
+
+    target = str(args.inspect_wasm).strip()
+    if target.startswith("demo:"):
+        demo_name = target.split(":", 1)[1].strip()
+        demos = build_demo_wasm_modules()
+        if demo_name not in demos:
+            print(f"[HYPERION LỖI] Không tìm thấy mẫu WASM demo '{demo_name}'.", file=sys.stderr)
+            return 1
+        raw_bytes = base64.b64decode(str(demos[demo_name]["wasm_base64"]))
+        mod_name = demo_name
+    else:
+        p = Path(target)
+        if not p.exists() or not p.is_file():
+            print(f"[HYPERION LỖI] Không tìm thấy tệp .wasm: {target}", file=sys.stderr)
+            return 1
+        raw_bytes = p.read_bytes()
+        mod_name = p.stem
+
+    res = inspect_wasm_bytes(raw_bytes, module_name=mod_name)
+    if args.json_out:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    print("=== KẾT QUẢ PHÂN TÍCH NHỊ PHÂN WEBASSEMBLY (.WASM) ===")
+    print(f"Mô-đun            : {res.get('module_name')} ({res.get('byte_size', 0)} bytes, phiên bản {res.get('wasm_version', 1)})")
+    print(f"Exports / Memory  : {res.get('exports', [])} | memory_pages={res.get('memory_pages', 0)}")
+    print(f"Tổng lỗi tìm thấy : {res.get('total_bugs', 0)}")
+    print(f"Tóm tắt           : {res.get('summary', '')}")
+    return 0 if res.get("ok") else 1
+
+
+def run_cross_equiv_cli(args: argparse.Namespace) -> int:
+    old_spec = str(args.cross_equiv[0]).strip()
+    new_spec = str(args.cross_equiv[1]).strip()
+
+    def load_spec(spec: str, explicit_lang: str) -> tuple[str, str]:
+        if spec.startswith("demo:"):
+            return spec, explicit_lang or "wasm"
+        p = Path(spec)
+        if not p.exists() or not p.is_file():
+            print(f"[HYPERION LỖI] Không tìm thấy tệp đối chiếu: {spec}", file=sys.stderr)
+            raise SystemExit(1)
+        lang = _detect_lang(p, explicit_lang)
+        if lang == "wasm":
+            import base64
+
+            return base64.b64encode(p.read_bytes()).decode("ascii"), "wasm"
+        return p.read_text(encoding="utf-8"), lang
+
+    old_code, old_lang = load_spec(old_spec, args.old_lang or args.lang)
+    new_code, new_lang = load_spec(new_spec, args.new_lang or "")
+    res = prove_cross_language_equivalence(
+        old_code,
+        new_code,
+        old_lang=old_lang,
+        new_lang=new_lang,
+    )
+    if args.json_out:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    print("=== KIỂM CHỨNG TƯƠNG ĐƯƠNG XUYÊN NGÔN NGỮ (HYPERION ULTRA) ===")
+    print(f"Cặp ngôn ngữ      : {res.get('old_language')} ({res.get('old_function')}) <-> {res.get('new_language')} ({res.get('new_function')})")
+    print(f"Trạng thái        : {res.get('status')} (Loại sai lệch: {res.get('divergence_kind') or 'không'})")
+    print(f"Tóm tắt           : {res.get('summary', '')}")
+    if res.get("counterexample"):
+        print(f"Phản ví dụ        : {json.dumps(res['counterexample'], ensure_ascii=False)}")
+    return 0 if res.get("ok") else 1
+
+
+def run_build_pcp_cli(args: argparse.Namespace) -> int:
+    path, code = _read_source_or_exit(args.build_pcp)
+    lang = _detect_lang(path, args.lang)
+    res = build_pcp_bundle(code, language=lang, fn_name=args.fn or None)
+    if args.pcp_out:
+        out_path = Path(args.pcp_out)
+        if out_path.parent and str(out_path.parent) not in ("", "."):
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+    if args.json_out:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    hashes = res.get("hashes", {})
+    print("=== KẾT QUẢ TẠO GÓI CHỨNG CHỈ VÁ LỖI PCP SHA-256 ===")
+    print(f"Tệp / Hàm         : {path.name} :: {res.get('function') or '<none>'}")
+    print(f"Trạng thái        : {res.get('status')}")
+    print(f"Bundle SHA-256    : {hashes.get('bundle_sha256', '')}")
+    if args.pcp_out:
+        print(f"Đã lưu tệp PCP    : {args.pcp_out}")
+    print(f"Tóm tắt           : {res.get('summary', '')}")
+    return 0 if res.get("ok") else 1
+
+
+def run_verify_pcp_cli(args: argparse.Namespace) -> int:
+    bundle_path = Path(args.verify_pcp)
+    if not bundle_path.exists() or not bundle_path.is_file():
+        print(f"[HYPERION LỖI] Không tìm thấy tệp PCP JSON: {args.verify_pcp}", file=sys.stderr)
+        return 1
+    try:
+        bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"[HYPERION LỖI] Không thể đọc tệp PCP JSON: {exc}", file=sys.stderr)
+        return 1
+    res = verify_pcp_bundle(bundle)
+    if args.json_out:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("valid") else 2
+    print("=== KẾT QUẢ XÁC THỰC CHỨNG CHỈ PCP SHA-256 ===")
+    print(f"Hợp lệ            : {'CÓ' if res.get('valid') else 'KHÔNG'}")
+    print(f"Trường giả mạo    : {res.get('tampered_fields', [])}")
+    print(f"Lỗi sau tái kiểm  : {res.get('reverify_bugs_after', 0)}")
+    print(f"Tóm tắt           : {res.get('summary', '')}")
+    return 0 if res.get("valid") else 2
+
+
 def run_cli_mode(args: argparse.Namespace) -> int:
     safety = SafetyConfig(
         max_workers=args.workers,
@@ -483,13 +662,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--dead-branches", default="", metavar="FILE", help="Phát hiện các nhánh code chết (UNSAT) trong tệp mã nguồn")
     p.add_argument("--trace-replay", default="", metavar="FILE", help="Tua từng bước đường chạy thực thi trên SSA IR")
     p.add_argument("--inputs", default="{}", help="Chuỗi JSON tham số đầu vào cho --trace-replay")
-    p.add_argument("--lang", default="", choices=["", "python", "typescript"], help="Ngôn ngữ mã nguồn (tự nhận diện nếu bỏ trống)")
-    p.add_argument("--fn", default="", help="Tên hàm mục tiêu (tùy chọn, dùng cho --auto-patch)")
+    p.add_argument("--lang", default="", choices=["", "python", "typescript", "c", "wasm"], help="Ngôn ngữ mã nguồn (tự nhận diện nếu bỏ trống)")
+    p.add_argument("--fn", default="", help="Tên hàm mục tiêu (tùy chọn, dùng cho --auto-patch, --octagon, --concolic-fuzz, --build-pcp)")
     p.add_argument("--auto-patch", default="", metavar="FILE", help="Tự động sinh bản vá lỗi đã kiểm chứng bằng CEGIS cho tệp mã nguồn")
     p.add_argument("--scan-security", default="", metavar="PATH", help="Quét chuỗi Taint liên hàm và phân tích bảo mật cho tệp hoặc thư mục")
     p.add_argument("--max-files", type=int, default=60, help="Số tệp tối đa khi quét --scan-security (mặc định: 60)")
     p.add_argument("--include-tests", action="store_true", help="Bao gồm cả tệp kiểm thử khi quét --scan-security")
     p.add_argument("--sarif-out", default="", metavar="FILE", help="Xuất báo cáo SARIF 2.1.0 JSON ra tệp chỉ định từ --scan-security")
+
+    # Nhóm lệnh HYPERION ULTRA
+    p.add_argument("--concolic-fuzz", default="", metavar="FILE", help="Chạy Concolic Hybrid Fuzzer dẫn đường bằng SMT DPLL(T)")
+    p.add_argument("--iterations", type=int, default=120, help="Số vòng lặp fuzz cho --concolic-fuzz (mặc định: 120)")
+    p.add_argument("--smt-budget", type=int, default=32, help="Ngân sách truy vấn SMT cho --concolic-fuzz (mặc định: 32)")
+    p.add_argument("--octagon", default="", metavar="FILE", help="Chạy phân tích bất biến quan hệ Octagon DBM")
+    p.add_argument("--inspect-wasm", default="", metavar="FILE", help="Phân tích nhị phân WebAssembly (.wasm hoặc demo:<name>)")
+    p.add_argument("--cross-equiv", nargs=2, metavar=("OLD_FILE", "NEW_FILE"), help="Kiểm chứng tương đương xuyên ngôn ngữ Python/TS/C/WASM")
+    p.add_argument("--old-lang", default="", choices=["", "python", "typescript", "c", "wasm"], help="Ngôn ngữ nguồn của tệp cũ cho --cross-equiv")
+    p.add_argument("--new-lang", default="", choices=["", "python", "typescript", "c", "wasm"], help="Ngôn ngữ nguồn của tệp mới cho --cross-equiv")
+    p.add_argument("--build-pcp", default="", metavar="FILE", help="Tạo gói chứng chỉ vá lỗi PCP SHA-256 kèm PoC chạy ngay")
+    p.add_argument("--pcp-out", default="", metavar="FILE", help="Đường dẫn lưu tệp JSON chứng chỉ PCP từ --build-pcp")
+    p.add_argument("--verify-pcp", default="", metavar="BUNDLE_JSON", help="Xác thực chữ ký SHA-256 và tái kiểm chứng gói PCP")
 
     # Nhóm lệnh MCP Server & Semantic Git Diff Guardrail
     p.add_argument("--mcp", action="store_true", help="Chạy máy chủ MCP chuẩn JSON-RPC 2.0 qua stdio (cho Antigravity, Claude Code, Codex, Cursor)")
@@ -536,6 +728,18 @@ if __name__ == "__main__":
         raise SystemExit(run_auto_patch_cli(parsed_args))
     if parsed_args.scan_security:
         raise SystemExit(run_scan_security_cli(parsed_args))
+    if parsed_args.concolic_fuzz:
+        raise SystemExit(run_concolic_fuzz_cli(parsed_args))
+    if parsed_args.octagon:
+        raise SystemExit(run_octagon_cli(parsed_args))
+    if parsed_args.inspect_wasm:
+        raise SystemExit(run_inspect_wasm_cli(parsed_args))
+    if parsed_args.cross_equiv:
+        raise SystemExit(run_cross_equiv_cli(parsed_args))
+    if parsed_args.build_pcp:
+        raise SystemExit(run_build_pcp_cli(parsed_args))
+    if parsed_args.verify_pcp:
+        raise SystemExit(run_verify_pcp_cli(parsed_args))
     if parsed_args.trace_replay:
         raise SystemExit(run_trace_replay_cli(parsed_args))
     if parsed_args.benchmark_cli or parsed_args.stress_cli:

@@ -183,10 +183,11 @@
       <!-- Khu vực làm việc chính -->
       <main class="studio">
         <nav class="tabs">
-          <button class="tab active" type="button" data-tab="telemetry">1. Hiệu năng &amp; Luồng xử lý</button>
-          <button class="tab" type="button" data-tab="cfg">2. Đồ thị CFG, Nhánh chết &amp; Tua vết</button>
-          <button class="tab" type="button" data-tab="inspector">3. Sinh Unit Test &amp; Kiểm chứng Refactor</button>
-          <button class="tab" type="button" data-tab="leaderboard">4. Diệt Mutant SMT &amp; Xếp hạng</button>
+          <button class="tab tab-btn active" type="button" data-tab="telemetry">1. Hiệu năng &amp; Luồng xử lý</button>
+          <button class="tab tab-btn" type="button" data-tab="cfg">2. Đồ thị CFG, Nhánh chết &amp; Tua vết</button>
+          <button class="tab tab-btn" type="button" data-tab="inspector">3. Sinh Unit Test &amp; Kiểm chứng Refactor</button>
+          <button class="tab tab-btn" type="button" data-tab="leaderboard">4. Diệt Mutant SMT &amp; Xếp hạng</button>
+          <button class="tab tab-btn tab-ultra" type="button" data-tab="ultra">5. Xưởng Ultra &amp; Đấu trường</button>
         </nav>
 
         <!-- Tab 1: Hiệu năng & Luồng xử lý -->
@@ -715,6 +716,421 @@
                 </thead>
                 <tbody></tbody>
               </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 5: Xưởng Ultra & Đấu trường đối kháng -->
+        <section class="tab-view" id="view-ultra">
+          <div class="panel inspector-header ultra-header">
+            <div class="pg-left">
+              <strong>Xưởng Ultra &amp; Đấu trường</strong>
+              <span class="badge ultra-ver-badge">HYPERION ULTRA</span>
+            </div>
+            <div class="ultra-sub-tabs" role="tablist" aria-label="Ngăn con Xưởng Ultra và Đấu trường">
+              <button class="ultra-sub-tab active" type="button" data-ultra-tab="ultra-fuzz">Concolic Fuzzer &amp; Octagon DBM</button>
+              <button class="ultra-sub-tab" type="button" data-ultra-tab="ultra-polyglot">WASM, C &amp; Tương đương đa ngôn ngữ</button>
+              <button class="ultra-sub-tab" type="button" data-ultra-tab="ultra-pcp">Time-Travel DPLL(T) &amp; Chứng chỉ PCP</button>
+              <button class="ultra-sub-tab" type="button" data-ultra-tab="ultra-arena">Đấu trường MCP Red vs Blue</button>
+            </div>
+          </div>
+
+          <!-- Ngăn con Ultra 1: Concolic Fuzzer & Octagon DBM -->
+          <div class="ultra-sub-view active" id="ultra-fuzz">
+            <div class="panel ultra-panel">
+              <div class="panel-head">
+                <h3>Concolic Hybrid Fuzzer &amp; Miền quan hệ Octagon DBM</h3>
+                <span class="badge" id="ultraFuzzStatusBadge">Sẵn sàng</span>
+              </div>
+
+              <div class="ultra-toolbar">
+                <div class="pg-left">
+                  <label class="ultra-inline-field">
+                    <span>Ngôn ngữ</span>
+                    <select id="ultraFuzzLang" aria-label="Chọn ngôn ngữ kiểm thử Concolic và Octagon">
+                      <option value="python" selected>Python</option>
+                      <option value="typescript">TypeScript / DSL</option>
+                      <option value="c">C (C-subset)</option>
+                    </select>
+                  </label>
+                  <label class="ultra-inline-field">
+                    <span>Số vòng lặp</span>
+                    <input type="number" id="ultraFuzzIter" min="10" max="1000" value="100" aria-label="Số vòng lặp Concolic Fuzzer" />
+                  </label>
+                  <button class="btn btn-sm" id="btnLoadUltraFuzzSample" type="button">Nạp mẫu chuẩn</button>
+                </div>
+                <div class="ultra-btn-group">
+                  <button class="btn btn-primary btn-sm" id="btnRunConcolicFuzz" type="button">
+                    <svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+                    </svg>
+                    Chạy Concolic Fuzzer
+                  </button>
+                  <button class="btn btn-accent-blue btn-sm" id="btnRunOctagon" type="button">
+                    <svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"></polygon>
+                    </svg>
+                    Phân tích Octagon DBM
+                  </button>
+                </div>
+              </div>
+
+              <textarea id="ultraFuzzCode" class="ultra-editor" spellcheck="false" aria-label="Mã nguồn kiểm thử Concolic Fuzzer và Octagon DBM"></textarea>
+
+              <div class="kpi-strip ultra-kpi-strip">
+                <div class="kpi-card">
+                  <span class="kpi-label">Độ phủ cạnh CFG</span>
+                  <span class="kpi-val kpi-accent" id="ultraFuzzCov">0.0%</span>
+                </div>
+                <div class="kpi-card">
+                  <span class="kpi-label">Giải SMT / Truy vấn</span>
+                  <span class="kpi-val kpi-blue" id="ultraFuzzSmt">0 / 0</span>
+                </div>
+                <div class="kpi-card">
+                  <span class="kpi-label">Phát hiện lỗi Crash</span>
+                  <span class="kpi-val" id="ultraFuzzCrashes">0</span>
+                </div>
+                <div class="kpi-card">
+                  <span class="kpi-label">Cảnh báo giả đã loại (Octagon)</span>
+                  <span class="kpi-val kpi-green" id="ultraOctEliminated">0</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel ultra-panel">
+              <div class="panel-head">
+                <h3>Biểu đồ lửa độ phủ theo vòng lặp</h3>
+                <span class="legend">
+                  <span><i class="dot ultra-dot-cov"></i>Độ phủ cạnh %</span>
+                  <span><i class="dot ultra-dot-smt"></i>Nhảy nhánh SMT</span>
+                  <span><i class="dot ultra-dot-crash"></i>Điểm phát hiện Crash</span>
+                </span>
+              </div>
+              <div class="ultra-chart-wrap">
+                <svg id="ultraCovChartSvg" class="ultra-cov-svg" viewBox="0 0 860 220" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Biểu đồ độ phủ Concolic Fuzzer theo từng vòng lặp">
+                  <text x="430" y="110" text-anchor="middle" dominant-baseline="middle" class="cg-empty-text">Chưa có đường cong độ phủ. Bấm "Chạy Concolic Fuzzer" để vẽ biểu đồ.</text>
+                </svg>
+              </div>
+            </div>
+
+            <div class="split-2">
+              <div class="panel ultra-panel">
+                <h3>Bất biến quan hệ Octagon DBM</h3>
+                <div id="ultraOctagonBox" class="mono-box ultra-tall-box">Bấm "Phân tích Octagon DBM" để tính toán bất biến tuyến tính quan hệ (±x ± y &lt;= c) và đối chiếu loại trừ cảnh báo giả so với miền khoảng Interval.</div>
+              </div>
+              <div class="panel ultra-panel">
+                <h3>Hồ sơ lỗi &amp; Tập mẫu đầu vào</h3>
+                <div class="table-wrap ultra-table-wrap">
+                  <table class="data-table" id="ultraCrashTable">
+                    <thead>
+                      <tr>
+                        <th>Loại / Nguồn</th>
+                        <th>Dòng</th>
+                        <th>Đầu vào tái hiện</th>
+                        <th>Chi tiết / Trạng thái</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td colspan="4" class="empty-msg">Chưa có dữ liệu chạy Concolic Fuzzer.</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Ngăn con Ultra 2: WASM, C & Tương đương đa ngôn ngữ -->
+          <div class="ultra-sub-view" id="ultra-polyglot">
+            <div class="panel ultra-panel">
+              <div class="panel-head">
+                <h3>Trình phân tích nhị phân WebAssembly (.wasm)</h3>
+                <span class="badge" id="wasmInspectBadge">Sẵn sàng</span>
+              </div>
+
+              <div class="wasm-drop-zone" id="wasmDropZone" role="button" tabindex="0" aria-label="Kéo thả hoặc chọn tệp nhị phân WebAssembly">
+                <input type="file" id="wasmFileInput" accept=".wasm" class="hidden" />
+                <div class="wasm-drop-icon" aria-hidden="true">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="17 8 12 3 7 8"></polyline>
+                    <line x1="12" y1="3" x2="12" y2="15"></line>
+                  </svg>
+                </div>
+                <div class="wasm-drop-copy">
+                  <strong>Kéo thả tệp nhị phân .wasm vào đây hoặc nhấp để chọn tệp</strong>
+                  <span id="wasmFileStatus">Chưa chọn tệp cục bộ — có thể chọn mô-đun mẫu bên dưới để phân tích ngay.</span>
+                </div>
+              </div>
+
+              <div class="ultra-toolbar" style="margin-top: 10px;">
+                <div class="pg-left">
+                  <label class="ultra-inline-field">
+                    <span>Mô-đun mẫu</span>
+                    <select id="wasmDemoSelect" aria-label="Chọn mô-đun WebAssembly mẫu">
+                      <option value="mem_oob_and_div">mem_oob_and_div — Tràn bộ nhớ tuyến tính &amp; chia 0</option>
+                      <option value="safe_clamp_add">safe_clamp_add — Cộng giới hạn an toàn</option>
+                      <option value="i32_wrap_calc">i32_wrap_calc — Tràn số i32 &amp; chia số âm</option>
+                    </select>
+                  </label>
+                  <button class="btn btn-sm" id="btnClearWasmFile" type="button">Dùng mô-đun mẫu</button>
+                </div>
+                <button class="btn btn-primary btn-sm" id="btnInspectWasm" type="button">
+                  <svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                  </svg>
+                  Phân tích tệp .wasm
+                </button>
+              </div>
+
+              <div id="wasmMetaBox" class="mono-box ultra-compact-box">Thông tin cấu trúc nhị phân (.wasm), phân đoạn (sections), hàm xuất (exports) và trang bộ nhớ sẽ hiển thị tại đây.</div>
+
+              <div class="split-2" style="margin-top: 10px;">
+                <div class="code-panel">
+                  <span class="sub-label">Mã trung gian Unified SSA IR đã nâng từ bytecode WASM</span>
+                  <pre id="wasmSsaViewer" class="mono-pre ultra-mono-pre">// Chưa nạp mô-đun .wasm. Bấm "Phân tích tệp .wasm" để giải mã và nâng lên SSA IR.</pre>
+                </div>
+                <div class="code-panel">
+                  <span class="sub-label">Phát hiện lỗi &amp; Đầu vào cụ thể gây sự cố</span>
+                  <div id="wasmBugsBox" class="mono-box ultra-tall-box">Chưa có kết quả săn lỗi trên mô-đun WebAssembly.</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel ultra-panel">
+              <div class="panel-head">
+                <h3>Kiểm chứng tương đương xuyên ngôn ngữ (Python / TypeScript / C / WASM)</h3>
+                <span class="badge shield-badge" id="crossEquivBadge">Chưa kiểm chứng</span>
+              </div>
+
+              <div class="ultra-toolbar">
+                <div class="pg-left">
+                  <button class="btn btn-sm" id="btnCrossPresetOverflow" type="button">Mẫu tràn i32 (Python vs C)</button>
+                  <button class="btn btn-sm" id="btnCrossPresetNegDiv" type="button">Mẫu chia số âm (Python vs C)</button>
+                  <button class="btn btn-sm" id="btnCrossPresetEquiv" type="button">Mẫu tương đương (Python ≡ C)</button>
+                </div>
+                <button class="btn btn-primary btn-sm" id="btnRunCrossEquiv" type="button">
+                  <svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3v18M5 7h14M3 13l2-6 2 6a2.5 2.5 0 0 1-4 0zM17 13l2-6 2 6a2.5 2.5 0 0 1-4 0zM8 21h8"></path>
+                  </svg>
+                  Kiểm chứng xuyên ngôn ngữ
+                </button>
+              </div>
+
+              <div class="split-2">
+                <div class="code-panel">
+                  <div class="ultra-editor-head">
+                    <span class="sub-label">Mã nguồn gốc (Ngôn ngữ 1)</span>
+                    <select id="crossOldLang" aria-label="Chọn ngôn ngữ cho mã nguồn gốc">
+                      <option value="python" selected>Python</option>
+                      <option value="typescript">TypeScript / DSL</option>
+                      <option value="c">C (C-subset)</option>
+                      <option value="wasm">WASM (demo:... / base64)</option>
+                    </select>
+                  </div>
+                  <textarea id="crossOldCode" class="ultra-editor" spellcheck="false" aria-label="Mã nguồn gốc kiểm chứng xuyên ngôn ngữ"></textarea>
+                </div>
+                <div class="code-panel">
+                  <div class="ultra-editor-head">
+                    <span class="sub-label">Mã nguồn đối chiếu (Ngôn ngữ 2)</span>
+                    <select id="crossNewLang" aria-label="Chọn ngôn ngữ cho mã nguồn đối chiếu">
+                      <option value="c" selected>C (C-subset)</option>
+                      <option value="typescript">TypeScript / DSL</option>
+                      <option value="python">Python</option>
+                      <option value="wasm">WASM (demo:... / base64)</option>
+                    </select>
+                  </div>
+                  <textarea id="crossNewCode" class="ultra-editor" spellcheck="false" aria-label="Mã nguồn đối chiếu kiểm chứng xuyên ngôn ngữ"></textarea>
+                </div>
+              </div>
+
+              <div id="crossEquivResult" class="mono-box ultra-tall-box" style="margin-top: 10px;">Bấm "Kiểm chứng xuyên ngôn ngữ" để phát hiện lệch ngữ nghĩa i32 (tràn số 32-bit, chia số âm làm tròn về 0) hoặc chứng minh tương đương bằng DPLL(T).</div>
+            </div>
+          </div>
+
+          <!-- Ngăn con Ultra 3: Time-Travel DPLL(T) & Chứng chỉ PCP -->
+          <div class="ultra-sub-view" id="ultra-pcp">
+            <div class="panel ultra-panel">
+              <div class="panel-head">
+                <h3>Tua bước bộ giải DPLL(T) &amp; Trạng thái SSA / Octagon</h3>
+                <span class="badge" id="traceStepBadge">Bước 0/0</span>
+              </div>
+
+              <div class="ultra-toolbar">
+                <div class="pg-left">
+                  <select id="solverTraceSourceSelect" aria-label="Chọn nguồn mã ghi vết DPLL(T)">
+                    <option value="ultraFuzz" selected>Dùng mã từ khung Fuzzer</option>
+                    <option value="pcpSource">Dùng mã từ khung PCP bên dưới</option>
+                  </select>
+                  <button class="btn btn-primary btn-sm" id="btnRunSolverTrace" type="button">
+                    <svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="10"></circle>
+                      <polyline points="12 6 12 12 16 14"></polyline>
+                    </svg>
+                    Ghi vết DPLL(T) từng bước
+                  </button>
+                </div>
+                <div class="ultra-stepper-group">
+                  <button class="btn btn-sm" id="btnSolverTracePrev" type="button">Bước trước</button>
+                  <button class="btn btn-sm" id="btnSolverTraceNext" type="button">Bước tiếp</button>
+                  <button class="btn btn-accent-blue btn-sm" id="btnTracePlay" type="button">Tự động chạy</button>
+                </div>
+              </div>
+
+              <div class="trace-slider-row">
+                <input type="range" id="traceStepSlider" min="0" max="0" value="0" aria-label="Thanh trượt tua bước bộ giải DPLL(T)" />
+              </div>
+
+              <div class="ultra-stats-pills" id="traceStatsRow">
+                <span class="badge">Truy vấn: 0</span>
+                <span class="badge">Quyết định: 0</span>
+                <span class="badge">Lan truyền: 0</span>
+                <span class="badge">Xung đột: 0</span>
+                <span class="badge">Mệnh đề học: 0</span>
+                <span class="badge">SAT / UNSAT: 0 / 0</span>
+              </div>
+
+              <div id="traceStepDetail" class="trace-step-card">Bấm "Ghi vết DPLL(T) từng bước" để quan sát quá trình ra quyết định, lan truyền đơn vị, kiểm tra lý thuyết, xung đột và học mệnh đề theo từng bước.</div>
+
+              <div class="sub-label" style="margin-top: 10px;">Dòng thời gian khối SSA IR, Khoảng giá trị &amp; Bất biến Octagon</div>
+              <div class="table-wrap ultra-table-wrap">
+                <table class="data-table" id="traceIrTimeline">
+                  <thead>
+                    <tr>
+                      <th>Khối</th>
+                      <th>Lệnh SSA IR</th>
+                      <th>Khoảng giá trị</th>
+                      <th>Bất biến Octagon DBM</th>
+                      <th>Cạnh đi ra</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td colspan="5" class="empty-msg">Chưa có dữ liệu dòng thời gian SSA / Octagon.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel ultra-panel">
+              <div class="panel-head">
+                <h3>Chứng chỉ vá lỗi (PCP SHA-256) &amp; PoC chạy ngay</h3>
+                <span class="badge shield-badge" id="pcpStatusBadge">Chưa tạo PCP</span>
+              </div>
+
+              <div class="ultra-toolbar">
+                <div class="pg-left">
+                  <select id="pcpLangSelect" aria-label="Chọn ngôn ngữ tạo gói chứng chỉ PCP">
+                    <option value="python" selected>Python</option>
+                    <option value="typescript">TypeScript / DSL</option>
+                  </select>
+                  <button class="btn btn-primary btn-sm" id="btnBuildPcp" type="button">Tạo gói PCP + PoC</button>
+                  <button class="btn btn-sm" id="btnVerifyPcp" type="button" disabled>Kiểm tra chữ ký PCP</button>
+                  <button class="btn btn-danger btn-sm" id="btnTamperTestPcp" type="button" disabled>Thử giả mạo bản vá</button>
+                  <button class="btn btn-sm" id="btnDownloadPcp" type="button" disabled>Tải PCP (.json)</button>
+                </div>
+              </div>
+
+              <div class="split-2">
+                <div class="shield-col">
+                  <span class="sub-label">Mã nguồn đầu vào cần tạo Chứng chỉ PCP</span>
+                  <textarea id="pcpSourceInput" class="ultra-editor ultra-editor-tall" spellcheck="false" aria-label="Mã nguồn tạo chứng chỉ PCP và PoC"></textarea>
+
+                  <span class="sub-label" style="margin-top: 8px;">Chuỗi băm toàn vẹn SHA-256</span>
+                  <div id="pcpHashesBox" class="mono-box ultra-hash-box">Chưa có chuỗi băm SHA-256. Bấm "Tạo gói PCP + PoC" để tổng hợp bản vá có bằng chứng mật mã.</div>
+                </div>
+
+                <div class="shield-col">
+                  <span class="sub-label">Kịch bản PoC tái hiện lỗi chạy ngay</span>
+                  <pre id="pcpPocViewer" class="mono-pre ultra-mono-pre">// Kịch bản PoC tái hiện lỗi sẽ hiển thị tại đây sau khi tạo gói PCP.</pre>
+
+                  <span class="sub-label" style="margin-top: 8px;">Nhật ký thẩm định chữ ký &amp; chống giả mạo</span>
+                  <div id="pcpVerifyBox" class="mono-box ultra-verify-box">Bấm "Kiểm tra chữ ký PCP" để kiểm chứng độc lập 5 mã băm SHA-256, hoặc bấm "Thử giả mạo bản vá" để kiểm tra khả năng phát hiện sửa đổi trái phép.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Ngăn con Ultra 4: Đấu trường MCP Red vs Blue -->
+          <div class="ultra-sub-view" id="ultra-arena">
+            <div class="panel ultra-panel">
+              <div class="panel-head">
+                <h3>Đấu trường MCP Red vs Blue (Trọng tài DPLL(T) &amp; CEGIS)</h3>
+                <div class="pg-left">
+                  <span class="badge" id="arenaMatchStatus">Chưa có trận đấu</span>
+                  <span class="badge arena-score-pill" id="arenaScorePill">Red 0 — 0 Blue</span>
+                </div>
+              </div>
+
+              <div class="arena-form-row">
+                <label class="field arena-title-field">
+                  <span>Tên trận đấu đối kháng</span>
+                  <input type="text" id="arenaTitleInput" value="Trận kiểm chứng cổng thanh toán" placeholder="Nhập tên trận đấu Red vs Blue..." />
+                </label>
+                <label class="field arena-lang-field">
+                  <span>Ngôn ngữ</span>
+                  <select id="arenaLangSelect" aria-label="Chọn ngôn ngữ mã nguồn trận đấu">
+                    <option value="python" selected>Python</option>
+                    <option value="typescript">TypeScript / DSL</option>
+                    <option value="c">C (C-subset)</option>
+                  </select>
+                </label>
+                <div class="arena-create-wrap">
+                  <button class="btn btn-primary btn-sm" id="btnArenaCreate" type="button">Khởi tạo trận đấu</button>
+                </div>
+              </div>
+
+              <span class="sub-label">Mã nguồn mục tiêu trên sàn đấu</span>
+              <textarea id="arenaCodeInput" class="ultra-editor" spellcheck="false" aria-label="Mã nguồn mục tiêu cho trận đấu Red vs Blue"></textarea>
+
+              <div class="ultra-toolbar" style="margin-top: 10px;">
+                <div class="pg-left">
+                  <button class="btn btn-primary btn-sm" id="btnArenaAutoRound" type="button">Chạy 1 vòng tự động Red vs Blue</button>
+                  <button class="btn btn-danger btn-sm" id="btnArenaRedAttack" type="button">Phe Red tấn công</button>
+                  <button class="btn btn-accent-blue btn-sm" id="btnArenaBlueDefend" type="button">Phe Blue phòng thủ CEGIS</button>
+                </div>
+                <button class="btn btn-sm" id="btnArenaRefresh" type="button">Làm mới đấu trường</button>
+              </div>
+            </div>
+
+            <div class="split-2">
+              <div class="panel ultra-panel">
+                <h3>Diễn biến trận đấu trực tiếp</h3>
+                <div id="arenaTimelineBox" class="arena-timeline">
+                  <div class="empty-msg">Chưa có trận đấu nào đang mở. Nhập mã nguồn và bấm "Khởi tạo trận đấu" hoặc chọn trận từ danh sách bên phải.</div>
+                </div>
+              </div>
+
+              <div class="panel ultra-panel">
+                <h3>Bảng xếp hạng ELO đấu trường</h3>
+                <div class="table-wrap ultra-table-wrap">
+                  <table class="data-table" id="arenaLeaderboardTable">
+                    <thead>
+                      <tr>
+                        <th>Hạng</th>
+                        <th>Đặc vụ</th>
+                        <th>Phe</th>
+                        <th>ELO</th>
+                        <th>T/B/H</th>
+                        <th>Đòn / Vá</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td colspan="6" class="empty-msg">Chưa có đặc vụ nào trên bảng xếp hạng ELO.</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <h3 style="margin-top: 12px;">Danh sách trận đấu gần đây</h3>
+                <div id="arenaMatchList" class="arena-match-list">
+                  <div class="empty-msg">Chưa có trận đấu nào được lưu trong SQLite.</div>
+                </div>
+              </div>
             </div>
           </div>
         </section>

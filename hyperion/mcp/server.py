@@ -15,17 +15,30 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from hyperion import __version__
 from hyperion.analysis.abstract_interp import run_abstract_interpretation
+from hyperion.analysis.octagon import analyze_octagon_source, run_octagon_analysis
+from hyperion.arena import ArenaEngine
 from hyperion.autofix import synthesize_verified_patch
 from hyperion.config import ROOT_DIR
+from hyperion.equivalence.cross_lang import prove_cross_language_equivalence
 from hyperion.equivalence.prover import prove_equivalence
+from hyperion.frontends.c_lifter import lift_c_source
 from hyperion.frontends.python_lifter import lift_python_source
 from hyperion.frontends.ts_dsl_parser import parse_ts_dsl_source
+from hyperion.frontends.wasm_lifter import (
+    build_demo_wasm_modules,
+    inspect_wasm_bytes,
+    lift_wasm_base64,
+    lift_wasm_bytes,
+)
+from hyperion.fuzzer import run_concolic_fuzz
 from hyperion.gitdiff.verifier import verify_git_diff
 from hyperion.ir.cfg import compute_cfg_analysis
 from hyperion.ir.optimizer import optimize_function_ssa
 from hyperion.ir.ssa import IRFunction, IRModule
 from hyperion.mutation.engine import IRInterpreter, kill_surviving_mutants
+from hyperion.pcp import build_pcp_bundle, verify_pcp_bundle
 from hyperion.security import build_sarif_report, scan_project_security
+from hyperion.solver.tracer import trace_solver_and_ir
 from hyperion.symbolic.engine import replay_function_trace, run_symbolic_execution
 from hyperion.testgen.generator import generate_all_frameworks
 
@@ -38,6 +51,13 @@ READ_ONLY_ANNOTATIONS = {
     "readOnlyHint": True,
     "destructiveHint": False,
     "idempotentHint": True,
+    "openWorldHint": False,
+}
+
+ARENA_ACTION_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
     "openWorldHint": False,
 }
 
@@ -261,6 +281,142 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
         "annotations": READ_ONLY_ANNOTATIONS,
     },
+    {
+        "name": "hyperion_concolic_fuzz",
+        "description": (
+            "Chạy kiểm thử mờ lai ghép Concolic dẫn đường bằng SMT DPLL(T) trên mã Python, TypeScript/JS hoặc C "
+            "để mở rộng độ phủ nhánh CFG và săn đầu vào gây sập chương trình."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Đoạn mã nguồn cần fuzz (hoặc truyền file_path)."},
+                "file_path": {"type": "string", "description": "Đường dẫn tệp mã nguồn cục bộ."},
+                "language": {
+                    "type": "string",
+                    "enum": ["python", "typescript", "c"],
+                    "default": "python",
+                    "description": "Ngôn ngữ nguồn: python, typescript hoặc c.",
+                },
+                "fn_name": {"type": "string", "description": "Tên hàm mục tiêu (tùy chọn)."},
+                "max_iterations": {"type": "integer", "default": 120, "minimum": 1, "maximum": 2000},
+                "smt_budget": {"type": "integer", "default": 32, "minimum": 0, "maximum": 512},
+                "seed": {"type": "integer", "default": 42},
+            },
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "hyperion_octagon_analyze",
+        "description": (
+            "Chạy phân tích trừu tượng quan hệ Octagon DBM (2n x 2n) để suy diễn bất biến dạng ±x ± y ≤ c, "
+            "chứng minh an toàn truy cập mảng và loại bỏ cảnh báo dương tính giả so với miền khoảng."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Đoạn mã nguồn cần phân tích (hoặc truyền file_path)."},
+                "file_path": {"type": "string", "description": "Đường dẫn tệp mã nguồn cục bộ."},
+                "language": {
+                    "type": "string",
+                    "enum": ["python", "typescript", "c"],
+                    "default": "python",
+                    "description": "Ngôn ngữ nguồn: python, typescript hoặc c.",
+                },
+                "fn_name": {"type": "string", "description": "Tên hàm mục tiêu (tùy chọn)."},
+            },
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "hyperion_cross_lang_equiv",
+        "description": (
+            "Kiểm chứng tương đương ngữ nghĩa xuyên ngôn ngữ giữa Python, TypeScript/JS, C và WebAssembly (.wasm), "
+            "phát hiện tràn số 32-bit (I32_OVERFLOW), khác biệt chia số âm (NEG_DIV_SEMANTICS) và sai lệch bẫy lỗi."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_code": {"type": "string", "description": "Mã nguồn gốc (hoặc chuỗi base64/demo:<name> cho WASM)."},
+                "new_code": {"type": "string", "description": "Mã nguồn đối chiếu (hoặc chuỗi base64/demo:<name> cho WASM)."},
+                "old_lang": {
+                    "type": "string",
+                    "enum": ["python", "typescript", "c", "wasm"],
+                    "default": "python",
+                },
+                "new_lang": {
+                    "type": "string",
+                    "enum": ["python", "typescript", "c", "wasm"],
+                    "default": "c",
+                },
+                "old_fn": {"type": "string", "description": "Tên hàm ở bản cũ (tùy chọn)."},
+                "new_fn": {"type": "string", "description": "Tên hàm ở bản mới (tùy chọn)."},
+            },
+            "required": ["old_code", "new_code"],
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "hyperion_build_pcp",
+        "description": (
+            "Tạo gói chứng chỉ vá lỗi mang chữ ký SHA-256 (PCP) kèm PoC tái hiện chạy ngay, "
+            "hoặc kiểm định tính toàn vẹn của một gói PCP sẵn có."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["build", "verify"],
+                    "default": "build",
+                    "description": "Chế độ: 'build' để tạo gói PCP mới, 'verify' để xác thực gói PCP.",
+                },
+                "code": {"type": "string", "description": "Mã nguồn cần tạo PCP (khi action='build')."},
+                "file_path": {"type": "string", "description": "Đường dẫn tệp mã nguồn (khi action='build')."},
+                "language": {
+                    "type": "string",
+                    "enum": ["python", "typescript", "c"],
+                    "default": "python",
+                },
+                "fn_name": {"type": "string", "description": "Tên hàm mục tiêu (tùy chọn)."},
+                "bundle": {"type": "object", "description": "Đối tượng JSON gói PCP cần kiểm tra (khi action='verify')."},
+            },
+            "required": ["action"],
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "hyperion_arena_action",
+        "description": (
+            "Điều khiển Đấu trường kiểm chứng đối kháng Red vs Blue lưu bền vững trên SQLite: "
+            "tạo trận đấu, gửi đòn tấn công Red, gửi bản vá phòng thủ Blue CEGIS, chạy vòng tự động, xem trạng thái và bảng xếp hạng ELO."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "attack", "defend", "auto_round", "status", "leaderboard"],
+                    "description": "Thao tác trên đấu trường Red vs Blue.",
+                },
+                "match_id": {"type": "integer", "description": "Mã trận đấu (bắt buộc cho attack/defend/auto_round/status chi tiết)."},
+                "title": {"type": "string", "description": "Tiêu đề trận đấu (khi action='create')."},
+                "code": {"type": "string", "description": "Mã nguồn mục tiêu (khi action='create')."},
+                "fn_name": {"type": "string", "description": "Tên hàm mục tiêu (tùy chọn khi action='create')."},
+                "language": {
+                    "type": "string",
+                    "enum": ["python", "typescript", "c", "wasm"],
+                    "default": "python",
+                },
+                "agent": {"type": "string", "description": "Tên agent Red hoặc Blue."},
+                "inputs": {"type": "object", "description": "Vector đầu vào phản ví dụ cho phe Red (tùy chọn, tự tìm nếu bỏ trống)."},
+                "patched_code": {"type": "string", "description": "Mã nguồn bản vá cho phe Blue (tùy chọn, tự vá CEGIS nếu bỏ trống)."},
+                "note": {"type": "string", "description": "Ghi chú kèm lượt đánh/phòng thủ."},
+            },
+            "required": ["action"],
+        },
+        "annotations": ARENA_ACTION_ANNOTATIONS,
+    },
 ]
 
 PROMPT_DEFINITIONS: List[Dict[str, Any]] = [
@@ -285,6 +441,13 @@ PROMPT_DEFINITIONS: List[Dict[str, Any]] = [
             {"name": "language", "description": "python hoặc typescript", "required": False},
         ],
     },
+    {
+        "name": "ultra_red_blue_audit",
+        "description": "Quy trình kiểm toán HYPERION ULTRA: Octagon -> Concolic Fuzz -> Đấu trường Red/Blue -> Chứng chỉ PCP SHA-256.",
+        "arguments": [
+            {"name": "language", "description": "python, typescript hoặc c", "required": False},
+        ],
+    },
 ]
 
 RESOURCE_DEFINITIONS: List[Dict[str, Any]] = [
@@ -303,6 +466,26 @@ RESOURCE_DEFINITIONS: List[Dict[str, Any]] = [
 ]
 
 
+def _normalize_mcp_lang(raw_lang: str, suffix: str = "") -> str:
+    explicit = (raw_lang or "").strip().lower()
+    if explicit in ("typescript", "ts", "javascript", "js", "tsx", "jsx"):
+        return "typescript"
+    if explicit in ("c", "cpp", "h"):
+        return "c"
+    if explicit in ("wasm", "wat", "webassembly"):
+        return "wasm"
+    if explicit == "python":
+        return "python"
+    ext = suffix.lower()
+    if ext in (".ts", ".tsx", ".js", ".jsx"):
+        return "typescript"
+    if ext in (".c", ".h"):
+        return "c"
+    if ext == ".wasm":
+        return "wasm"
+    return "python"
+
+
 def _resolve_code_and_lang(args: Dict[str, Any]) -> Tuple[Optional[str], str, str, Optional[str]]:
     """Đọc mã nguồn từ `code` hoặc `file_path` kèm nhận diện ngôn ngữ."""
     raw_code = args.get("code")
@@ -310,8 +493,9 @@ def _resolve_code_and_lang(args: Dict[str, Any]) -> Tuple[Optional[str], str, st
     explicit_lang = str(args.get("language") or "").strip().lower()
 
     if isinstance(raw_code, str) and raw_code.strip():
-        lang = "typescript" if explicit_lang in ("typescript", "ts", "javascript", "js") else "python"
-        return raw_code, lang, f"<mcp>.{'ts' if lang == 'typescript' else 'py'}", None
+        lang = _normalize_mcp_lang(explicit_lang)
+        ext = {"typescript": "ts", "c": "c", "wasm": "wasm"}.get(lang, "py")
+        return raw_code, lang, f"<mcp>.{ext}", None
 
     if isinstance(raw_path, str) and raw_path.strip():
         p = Path(raw_path).resolve()
@@ -321,10 +505,7 @@ def _resolve_code_and_lang(args: Dict[str, Any]) -> Tuple[Optional[str], str, st
             text = p.read_text(encoding="utf-8", errors="replace")
         except Exception as exc:
             return None, "python", raw_path, f"Không thể đọc tệp '{raw_path}': {exc}"
-        if explicit_lang:
-            lang = "typescript" if explicit_lang in ("typescript", "ts", "javascript", "js") else "python"
-        else:
-            lang = "typescript" if p.suffix.lower() in (".ts", ".tsx", ".js", ".jsx") else "python"
+        lang = _normalize_mcp_lang(explicit_lang, suffix=p.suffix)
         return text, lang, str(p), None
 
     return None, "python", "<mcp>", "Cần truyền 'code' (chuỗi mã nguồn) hoặc 'file_path' (đường dẫn tệp)."
@@ -334,11 +515,14 @@ def _lift_and_select(
     code: str, lang: str, source_file: str, fn_name: Optional[str] = None
 ) -> Tuple[IRModule, List[IRFunction]]:
     stem = Path(source_file).stem if not source_file.startswith("<") else "mcp_snippet"
-    mod = (
-        parse_ts_dsl_source(code, module_name=stem, source_file=source_file)
-        if lang == "typescript"
-        else lift_python_source(code, module_name=stem, source_file=source_file)
-    )
+    if lang == "typescript":
+        mod = parse_ts_dsl_source(code, module_name=stem, source_file=source_file)
+    elif lang == "c":
+        mod = lift_c_source(code, module_name=stem, source_file=source_file)
+    elif lang == "wasm":
+        mod = lift_wasm_base64(code, module_name=stem)
+    else:
+        mod = lift_python_source(code, module_name=stem, source_file=source_file)
     if not mod.functions:
         return mod, []
     if fn_name:
@@ -350,10 +534,11 @@ def _lift_and_select(
 class HyperionMCPCore:
     """Bộ xử lý giao thức MCP JSON-RPC 2.0 dùng chung cho cả Stdio và Streamable HTTP."""
 
-    def __init__(self) -> None:
+    def __init__(self, arena: Optional[ArenaEngine] = None) -> None:
         self._lock = threading.RLock()
         self._recent_calls: Deque[Dict[str, Any]] = deque(maxlen=MAX_CALL_LOG)
         self._total_calls = 0
+        self.arena: ArenaEngine = arena if arena is not None else ArenaEngine()
 
     def _record_call(
         self, transport: str, tool_name: str, duration_ms: float, ok: bool, summary: str
@@ -660,6 +845,159 @@ class HyperionMCPCore:
                 )
                 return res, not ok
 
+            if name == "hyperion_concolic_fuzz":
+                code, lang, _src_file, err = _resolve_code_and_lang(args)
+                if err or code is None:
+                    raise ValueError(err or "Thiếu mã nguồn.")
+                max_iterations = max(1, min(int(args.get("max_iterations", 120)), 2000))
+                smt_budget = max(0, min(int(args.get("smt_budget", 32)), 512))
+                seed = int(args.get("seed", 42))
+                res = run_concolic_fuzz(
+                    code,
+                    language=lang,
+                    fn_name=str(args["fn_name"]) if args.get("fn_name") else None,
+                    max_iterations=max_iterations,
+                    smt_budget=smt_budget,
+                    seed=seed,
+                )
+                ok = bool(res.get("ok", False))
+                self._record_call(
+                    transport,
+                    name,
+                    (time.perf_counter() - t0) * 1000,
+                    ok,
+                    str(res.get("summary") or ""),
+                )
+                return res, not ok
+
+            if name == "hyperion_octagon_analyze":
+                code, lang, _src_file, err = _resolve_code_and_lang(args)
+                if err or code is None:
+                    raise ValueError(err or "Thiếu mã nguồn.")
+                res = analyze_octagon_source(
+                    code,
+                    language=lang,
+                    fn_name=str(args["fn_name"]) if args.get("fn_name") else None,
+                )
+                ok = bool(res.get("ok", False))
+                self._record_call(
+                    transport,
+                    name,
+                    (time.perf_counter() - t0) * 1000,
+                    ok,
+                    str(res.get("summary") or ""),
+                )
+                return res, not ok
+
+            if name == "hyperion_cross_lang_equiv":
+                old_code = str(args.get("old_code") or "")
+                new_code = str(args.get("new_code") or "")
+                if not old_code.strip() or not new_code.strip():
+                    raise ValueError("Cần cung cấp đầy đủ 'old_code' và 'new_code'.")
+                res = prove_cross_language_equivalence(
+                    old_code,
+                    new_code,
+                    old_lang=str(args.get("old_lang") or "python"),
+                    new_lang=str(args.get("new_lang") or "c"),
+                    old_fn=str(args["old_fn"]) if args.get("old_fn") else None,
+                    new_fn=str(args["new_fn"]) if args.get("new_fn") else None,
+                )
+                ok = bool(res.get("ok", False))
+                self._record_call(
+                    transport,
+                    name,
+                    (time.perf_counter() - t0) * 1000,
+                    ok,
+                    str(res.get("summary") or res.get("status") or ""),
+                )
+                return res, not ok
+
+            if name == "hyperion_build_pcp":
+                action = str(args.get("action") or "build").strip().lower()
+                if action == "verify":
+                    bundle = args.get("bundle")
+                    if not isinstance(bundle, dict):
+                        raise ValueError("Tham số 'bundle' phải là đối tượng JSON hợp lệ khi action='verify'.")
+                    res = verify_pcp_bundle(bundle)
+                elif action == "build":
+                    code, lang, _src_file, err = _resolve_code_and_lang(args)
+                    if err or code is None:
+                        raise ValueError(err or "Thiếu mã nguồn.")
+                    res = build_pcp_bundle(
+                        code,
+                        language=lang,
+                        fn_name=str(args["fn_name"]) if args.get("fn_name") else None,
+                    )
+                else:
+                    raise ValueError(f"Action '{action}' không hợp lệ cho hyperion_build_pcp (chỉ 'build' hoặc 'verify').")
+                ok = bool(res.get("ok", False))
+                self._record_call(
+                    transport,
+                    name,
+                    (time.perf_counter() - t0) * 1000,
+                    ok,
+                    str(res.get("summary") or ""),
+                )
+                return res, not ok
+
+            if name == "hyperion_arena_action":
+                action = str(args.get("action") or "status").strip().lower()
+                if action == "create":
+                    code = str(args.get("code") or "")
+                    if not code.strip():
+                        raise ValueError("Cần cung cấp 'code' khi tạo trận đấu (action='create').")
+                    res = self.arena.create_match(
+                        title=str(args.get("title") or "Trận đấu MCP Red vs Blue"),
+                        code=code,
+                        language=str(args.get("language") or "python"),
+                        fn_name=str(args["fn_name"]) if args.get("fn_name") else None,
+                        red_agent=str(args.get("agent") or "Red-Auto"),
+                    )
+                elif action == "attack":
+                    if args.get("match_id") is None:
+                        raise ValueError("Cần cung cấp 'match_id' khi action='attack'.")
+                    res = self.arena.submit_red_attack(
+                        match_id=int(args["match_id"]),
+                        agent=str(args.get("agent") or "Red-Auto"),
+                        inputs=args.get("inputs") if isinstance(args.get("inputs"), dict) else None,
+                        note=str(args.get("note") or ""),
+                    )
+                elif action == "defend":
+                    if args.get("match_id") is None:
+                        raise ValueError("Cần cung cấp 'match_id' khi action='defend'.")
+                    res = self.arena.submit_blue_defense(
+                        match_id=int(args["match_id"]),
+                        agent=str(args.get("agent") or "Blue-CEGIS"),
+                        patched_code=str(args.get("patched_code") or ""),
+                        note=str(args.get("note") or ""),
+                    )
+                elif action == "auto_round":
+                    if args.get("match_id") is None:
+                        raise ValueError("Cần cung cấp 'match_id' khi action='auto_round'.")
+                    res = self.arena.run_auto_round(int(args["match_id"]))
+                elif action == "status":
+                    if args.get("match_id") is not None:
+                        m = self.arena.get_match(int(args["match_id"]))
+                        if m is None:
+                            res = {"ok": False, "error": f"Không tìm thấy trận đấu #{args['match_id']}."}
+                        else:
+                            res = {"ok": True, "match": m}
+                    else:
+                        res = {"ok": True, "matches": self.arena.list_matches(limit=20)}
+                elif action == "leaderboard":
+                    res = {"ok": True, "leaderboard": self.arena.get_leaderboard(limit=20)}
+                else:
+                    raise ValueError(f"Action '{action}' không hợp lệ cho hyperion_arena_action.")
+                ok = bool(res.get("ok", False))
+                self._record_call(
+                    transport,
+                    name,
+                    (time.perf_counter() - t0) * 1000,
+                    ok,
+                    str(res.get("summary") or f"arena:{action}"),
+                )
+                return res, not ok
+
             raise KeyError(f"Không tìm thấy công cụ MCP '{name}'.")
 
         except Exception as exc:
@@ -791,6 +1129,23 @@ class HyperionMCPCore:
                     "id": req_id,
                     "result": {
                         "description": "Quy trình tự vá lỗi CEGIS và xác minh tương đương bằng HYPERION.",
+                        "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+                    },
+                }
+            if pname == "ultra_red_blue_audit":
+                lang = str(pargs.get("language") or "python")
+                text = (
+                    f"Hãy thực hiện quy trình kiểm toán đối kháng HYPERION ULTRA (language='{lang}'): "
+                    "1) Gọi `hyperion_octagon_analyze` để kiểm chứng bất biến quan hệ mảng và loại bỏ cảnh báo giả. "
+                    "2) Gọi `hyperion_concolic_fuzz` để mở rộng độ phủ nhánh bằng DPLL(T) và săn phản ví dụ lỗi. "
+                    "3) Gọi `hyperion_arena_action` với action='create' rồi 'auto_round' để phe Red tấn công và phe Blue tự vá CEGIS. "
+                    "4) Gọi `hyperion_build_pcp` (action='build' và 'verify') để xuất chứng chỉ SHA-256 và xác nhận tính toàn vẹn."
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "description": "Quy trình kiểm toán đối kháng Red vs Blue và cấp chứng chỉ PCP SHA-256.",
                         "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
                     },
                 }

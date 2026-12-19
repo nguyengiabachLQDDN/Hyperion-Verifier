@@ -1,5 +1,6 @@
 """Máy chủ ThreadingHTTPServer không phụ thuộc thư viện ngoài: REST API, SSE và Web Studio."""
 
+import base64
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -7,14 +8,24 @@ import mimetypes
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from hyperion.analysis.abstract_interp import run_abstract_interpretation
+from hyperion.analysis.octagon import analyze_octagon_source
+from hyperion.arena import ArenaEngine
 from hyperion.autofix import synthesize_verified_patch
 from hyperion.config import RunConfig, WEB_DIR
+from hyperion.equivalence.cross_lang import prove_cross_language_equivalence
 from hyperion.equivalence.prover import prove_equivalence
+from hyperion.frontends.c_lifter import lift_c_source
 from hyperion.frontends.python_lifter import lift_python_source
 from hyperion.frontends.ts_dsl_parser import parse_ts_dsl_source
+from hyperion.frontends.wasm_lifter import (
+    build_demo_wasm_modules,
+    inspect_wasm_bytes,
+    lift_wasm_base64,
+)
+from hyperion.fuzzer import run_concolic_fuzz
 from hyperion.gitdiff.verifier import verify_git_diff
 from hyperion.ir.cfg import compute_cfg_analysis
 from hyperion.ir.optimizer import optimize_function_ssa
@@ -26,7 +37,9 @@ from hyperion.mutation.engine import (
     run_mutation_testing,
 )
 from hyperion.orchestrator.coordinator import HyperionOrchestrator
+from hyperion.pcp import build_pcp_bundle, verify_pcp_bundle
 from hyperion.security import build_sarif_report, scan_project_security
+from hyperion.solver.tracer import trace_solver_and_ir
 from hyperion.symbolic.engine import replay_function_trace, run_symbolic_execution
 from hyperion.testgen.generator import (
     _emit_js_suite,
@@ -41,8 +54,12 @@ MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 
 def _lift_snippet(code: str, lang: str, name: str = "playground") -> IRModule:
     norm_lang = (lang or "python").strip().lower()
-    if norm_lang in ("typescript", "ts", "javascript", "js"):
+    if norm_lang in ("typescript", "ts", "javascript", "js", "tsx", "jsx"):
         return parse_ts_dsl_source(code, module_name=name, source_file=f"<{name}>.ts")
+    if norm_lang in ("c", "cpp", "h"):
+        return lift_c_source(code, module_name=name, source_file=f"<{name}>.c")
+    if norm_lang in ("wasm", "wat", "webassembly"):
+        return lift_wasm_base64(code, module_name=name)
     return lift_python_source(code, module_name=name, source_file=f"<{name}>.py")
 
 
@@ -202,8 +219,15 @@ class HyperionHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address: Tuple[str, int], orchestrator: HyperionOrchestrator) -> None:
         self.orchestrator = orchestrator
-        self.mcp_core = HyperionMCPCore()
+        self.arena_events: List[Dict[str, Any]] = []
+        self.arena = ArenaEngine(event_callback=self._on_arena_event)
+        self.mcp_core = HyperionMCPCore(arena=self.arena)
         super().__init__(server_address, HyperionRequestHandler)
+
+    def _on_arena_event(self, event: Dict[str, Any]) -> None:
+        self.arena_events.insert(0, event)
+        if len(self.arena_events) > 50:
+            del self.arena_events[50:]
 
 
 class HyperionRequestHandler(BaseHTTPRequestHandler):
@@ -219,6 +243,10 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
     @property
     def mcp(self) -> HyperionMCPCore:
         return self.server.mcp_core  # type: ignore[attr-defined]
+
+    @property
+    def arena(self) -> ArenaEngine:
+        return self.server.arena  # type: ignore[attr-defined]
 
     def _send_json(
         self,
@@ -402,6 +430,25 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/leaderboard":
             self._send_json({"runs": self.orch.db.list_runs(limit=40)})
+            return
+        if path == "/api/wasm-demos":
+            self._send_json(build_demo_wasm_modules())
+            return
+        if path == "/api/arena/matches":
+            qs = parse_qs(parsed.query)
+            try:
+                limit = int((qs.get("limit") or ["20"])[0])
+            except ValueError:
+                limit = 20
+            self._send_json({"matches": self.arena.list_matches(limit=limit)})
+            return
+        if path == "/api/arena/leaderboard":
+            qs = parse_qs(parsed.query)
+            try:
+                limit = int((qs.get("limit") or ["20"])[0])
+            except ValueError:
+                limit = 20
+            self._send_json({"leaderboard": self.arena.get_leaderboard(limit=limit)})
             return
         if path == "/api/mcp-info":
             port = int(self.server.server_address[1])
@@ -743,6 +790,207 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw_sarif)
             self.wfile.flush()
+            return
+
+        if path == "/api/octagon":
+            code = str(body.get("code") or "")
+            if not code.strip():
+                self._send_json({"error": "Mã nguồn phân tích Octagon đang trống."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            lang = str(body.get("language") or "python")
+            fn_name = body.get("fn_name") or body.get("function_name")
+            res = analyze_octagon_source(code, language=lang, fn_name=str(fn_name) if fn_name else None)
+            self._send_json(res, status=HTTPStatus.OK if res.get("ok", True) else HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/concolic-fuzz":
+            code = str(body.get("code") or "")
+            if not code.strip():
+                self._send_json({"error": "Mã nguồn chạy Concolic Fuzzer đang trống."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                max_iterations = max(1, min(int(body.get("max_iterations", 120)), 2000))
+                smt_budget = max(0, min(int(body.get("smt_budget", 32)), 512))
+                seed = int(body.get("seed", 42))
+            except (TypeError, ValueError):
+                self._send_json({"error": "Tham số max_iterations, smt_budget hoặc seed phải là số nguyên."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            lang = str(body.get("language") or "python")
+            fn_name = body.get("fn_name") or body.get("function_name")
+            res = run_concolic_fuzz(
+                code,
+                language=lang,
+                fn_name=str(fn_name) if fn_name else None,
+                max_iterations=max_iterations,
+                smt_budget=smt_budget,
+                seed=seed,
+            )
+            self._send_json(res, status=HTTPStatus.OK if res.get("ok", True) else HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/solver-trace":
+            code = str(body.get("code") or "")
+            if not code.strip():
+                self._send_json({"error": "Mã nguồn ghi vết bộ giải DPLL(T) đang trống."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                max_paths = max(1, min(int(body.get("max_paths", 32)), 256))
+            except (TypeError, ValueError):
+                self._send_json({"error": "Tham số max_paths phải là số nguyên hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            lang = str(body.get("language") or "python")
+            fn_name = body.get("fn_name") or body.get("function_name")
+            res = trace_solver_and_ir(
+                code,
+                language=lang,
+                fn_name=str(fn_name) if fn_name else None,
+                max_paths=max_paths,
+            )
+            self._send_json(res, status=HTTPStatus.OK if res.get("ok", True) else HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/wasm-inspect":
+            raw_b64 = str(body.get("wasm_base64") or "").strip()
+            demo_name = str(body.get("demo_name") or "").strip()
+            module_name = str(body.get("module_name") or "").strip()
+            if demo_name.startswith("demo:"):
+                demo_name = demo_name.split(":", 1)[1].strip()
+            if demo_name:
+                demos = build_demo_wasm_modules()
+                if demo_name not in demos:
+                    self._send_json({"error": f"Không tìm thấy mẫu WASM '{demo_name}'."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                raw_b64 = str(demos[demo_name].get("wasm_base64") or "")
+                module_name = module_name or demo_name
+            if not raw_b64:
+                self._send_json({"error": "Cần truyền 'wasm_base64' hoặc 'demo_name'."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                wasm_bytes = base64.b64decode(raw_b64, validate=True)
+            except Exception:
+                self._send_json({"error": "Dữ liệu wasm_base64 không đúng định dạng Base64."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if len(wasm_bytes) < 8 or wasm_bytes[:4] != b"\x00asm":
+                self._send_json({"error": "Tệp không phải nhị phân WebAssembly hợp lệ (thiếu magic \\x00asm)."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            res = inspect_wasm_bytes(wasm_bytes, module_name=module_name or "wasm_upload")
+            self._send_json(res, status=HTTPStatus.OK if res.get("ok", True) else HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/cross-equiv":
+            old_code = str(body.get("old_code") or "")
+            new_code = str(body.get("new_code") or "")
+            if not old_code.strip() or not new_code.strip():
+                self._send_json({"error": "Cần cung cấp đầy đủ 'old_code' và 'new_code'."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            res = prove_cross_language_equivalence(
+                old_code,
+                new_code,
+                old_lang=str(body.get("old_lang") or "python"),
+                new_lang=str(body.get("new_lang") or "c"),
+                old_fn=str(body["old_fn"]) if body.get("old_fn") else None,
+                new_fn=str(body["new_fn"]) if body.get("new_fn") else None,
+            )
+            self._send_json(res, status=HTTPStatus.OK)
+            return
+
+        if path == "/api/pcp/build":
+            code = str(body.get("code") or "")
+            if not code.strip():
+                self._send_json({"error": "Mã nguồn tạo chứng chỉ PCP đang trống."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                max_iterations = max(1, min(int(body.get("max_iterations", 8)), 32))
+            except (TypeError, ValueError):
+                self._send_json({"error": "Tham số max_iterations phải là số nguyên hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            fn_name = body.get("fn_name") or body.get("function_name")
+            res = build_pcp_bundle(
+                code,
+                language=str(body.get("language") or "python"),
+                fn_name=str(fn_name) if fn_name else None,
+                max_iterations=max_iterations,
+            )
+            self._send_json(res, status=HTTPStatus.OK)
+            return
+
+        if path == "/api/pcp/verify":
+            bundle = body.get("bundle") if "bundle" in body else body
+            if not isinstance(bundle, dict) or not bundle:
+                self._send_json({"error": "Cần truyền đối tượng JSON 'bundle' hợp lệ để xác thực PCP."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            res = verify_pcp_bundle(bundle)
+            self._send_json(res, status=HTTPStatus.OK)
+            return
+
+        if path == "/api/arena/create":
+            code = str(body.get("code") or "")
+            if not code.strip():
+                self._send_json({"error": "Mã nguồn tạo trận đấu Arena đang trống."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            res = self.arena.create_match(
+                title=str(body.get("title") or "Trận đấu Red vs Blue"),
+                code=code,
+                language=str(body.get("language") or "python"),
+                fn_name=str(body["fn_name"]) if body.get("fn_name") else None,
+                red_agent=str(body.get("red_agent") or "Red-Auto"),
+                blue_agent=str(body.get("blue_agent") or "Blue-CEGIS"),
+            )
+            self._send_json(res, status=HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/arena/attack":
+            if body.get("match_id") is None:
+                self._send_json({"error": "Thiếu tham số match_id."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                match_id = int(body["match_id"])
+            except (TypeError, ValueError):
+                self._send_json({"error": "Tham số match_id phải là số nguyên."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            inputs_raw = body.get("inputs")
+            if inputs_raw is not None and not isinstance(inputs_raw, dict):
+                self._send_json({"error": "Tham số inputs phải là đối tượng JSON."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            res = self.arena.submit_red_attack(
+                match_id=match_id,
+                agent=str(body.get("agent") or "Red-Auto"),
+                attack_type=str(body.get("attack_type") or "counterexample"),
+                inputs=inputs_raw,
+                note=str(body.get("note") or ""),
+            )
+            self._send_json(res, status=HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/arena/defend":
+            if body.get("match_id") is None:
+                self._send_json({"error": "Thiếu tham số match_id."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                match_id = int(body["match_id"])
+            except (TypeError, ValueError):
+                self._send_json({"error": "Tham số match_id phải là số nguyên."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            res = self.arena.submit_blue_defense(
+                match_id=match_id,
+                agent=str(body.get("agent") or "Blue-CEGIS"),
+                patched_code=str(body.get("patched_code") or ""),
+                note=str(body.get("note") or ""),
+            )
+            self._send_json(res, status=HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/arena/auto-round":
+            if body.get("match_id") is None:
+                self._send_json({"error": "Thiếu tham số match_id."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            try:
+                match_id = int(body["match_id"])
+            except (TypeError, ValueError):
+                self._send_json({"error": "Tham số match_id phải là số nguyên."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            res = self.arena.run_auto_round(match_id)
+            self._send_json(res, status=HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
             return
 
         self._send_json({"error": "Không tìm thấy đường dẫn API yêu cầu."}, status=HTTPStatus.NOT_FOUND)
