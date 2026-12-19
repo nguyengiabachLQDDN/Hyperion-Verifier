@@ -14,9 +14,11 @@ from hyperion.config import RunConfig, WEB_DIR
 from hyperion.equivalence.prover import prove_equivalence
 from hyperion.frontends.python_lifter import lift_python_source
 from hyperion.frontends.ts_dsl_parser import parse_ts_dsl_source
+from hyperion.gitdiff.verifier import verify_git_diff
 from hyperion.ir.cfg import compute_cfg_analysis
 from hyperion.ir.optimizer import optimize_function_ssa
 from hyperion.ir.ssa import IRFunction, IRModule
+from hyperion.mcp.server import MCP_PROTOCOL_VERSION, HyperionMCPCore
 from hyperion.mutation.engine import (
     IRInterpreter,
     kill_surviving_mutants,
@@ -198,6 +200,7 @@ class HyperionHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address: Tuple[str, int], orchestrator: HyperionOrchestrator) -> None:
         self.orchestrator = orchestrator
+        self.mcp_core = HyperionMCPCore()
         super().__init__(server_address, HyperionRequestHandler)
 
 
@@ -211,11 +214,16 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
     def orch(self) -> HyperionOrchestrator:
         return self.server.orchestrator  # type: ignore[attr-defined]
 
+    @property
+    def mcp(self) -> HyperionMCPCore:
+        return self.server.mcp_core  # type: ignore[attr-defined]
+
     def _send_json(
         self,
         payload: Any,
         status: int = HTTPStatus.OK,
         close_connection: bool = False,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         if close_connection:
@@ -224,6 +232,9 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
@@ -246,7 +257,7 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
                 break
             remaining -= len(chunk)
 
-    def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+    def _read_json_any(self) -> Tuple[Optional[Any], Optional[str], int]:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -277,6 +288,12 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
             data = json.loads(raw.decode("utf-8"))
         except Exception:
             return None, "Dữ liệu JSON gửi lên bị lỗi cú pháp hoặc sai mã hóa UTF-8.", HTTPStatus.BAD_REQUEST
+        return data, None, HTTPStatus.OK
+
+    def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], Optional[str], int]:
+        data, err, code = self._read_json_any()
+        if err is not None:
+            return None, err, code
         if not isinstance(data, dict):
             return None, "Dữ liệu JSON gửi lên phải là một đối tượng (JSON object).", HTTPStatus.BAD_REQUEST
         return data, None, HTTPStatus.OK
@@ -384,6 +401,24 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/leaderboard":
             self._send_json({"runs": self.orch.db.list_runs(limit=40)})
             return
+        if path == "/api/mcp-info":
+            port = int(self.server.server_address[1])
+            self._send_json(self.mcp.get_info(port=port))
+            return
+        if path == "/mcp":
+            port = int(self.server.server_address[1])
+            self._send_json(
+                {
+                    "server": "hyperion-verifier",
+                    "transport": "streamable-http",
+                    "protocol_version": MCP_PROTOCOL_VERSION,
+                    "endpoint": f"http://127.0.0.1:{port}/mcp",
+                    "hint": "Gửi yêu cầu JSON-RPC 2.0 bằng phương thức POST tới đường dẫn /mcp.",
+                },
+                status=HTTPStatus.METHOD_NOT_ALLOWED,
+                extra_headers={"Allow": "POST", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION},
+            )
+            return
         if path.startswith("/api/function/"):
             raw_id = path.split("/api/function/", 1)[1].strip("/")
             if raw_id.isdigit():
@@ -402,6 +437,35 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+
+        if path == "/mcp":
+            msg, err_msg, err_code = self._read_json_any()
+            if err_msg is not None:
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": err_msg},
+                    },
+                    status=err_code,
+                    close_connection=self.close_connection,
+                    extra_headers={"MCP-Protocol-Version": MCP_PROTOCOL_VERSION},
+                )
+                return
+            resp = self.mcp.handle_jsonrpc_message(msg, transport="http")
+            if resp is None:
+                self.send_response(HTTPStatus.ACCEPTED)
+                self.send_header("Content-Length", "0")
+                self.send_header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
+                self.end_headers()
+                self.wfile.flush()
+                return
+            self._send_json(
+                resp,
+                status=HTTPStatus.OK,
+                extra_headers={"MCP-Protocol-Version": MCP_PROTOCOL_VERSION},
+            )
+            return
 
         body, err_msg, err_code = self._read_json_body()
         if body is None:
@@ -573,6 +637,18 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
                     "trace_steps": steps,
                 }
             )
+            return
+
+        if path == "/api/git-diff":
+            res = verify_git_diff(
+                repo_path=str(body.get("repo_path") or "."),
+                mode=str(body.get("mode") or "working"),
+                base_ref=str(body.get("base_ref") or "HEAD"),
+                head_ref=str(body.get("head_ref") or ""),
+                strict=bool(body.get("strict", False)),
+            )
+            status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+            self._send_json(res, status=status)
             return
 
         self._send_json({"error": "Không tìm thấy đường dẫn API yêu cầu."}, status=HTTPStatus.NOT_FOUND)

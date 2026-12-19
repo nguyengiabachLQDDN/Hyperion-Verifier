@@ -342,6 +342,7 @@
               <button class="sub-tab active" type="button" data-sub-tab="sub-analyze">Phân tích nhanh</button>
               <button class="sub-tab" type="button" data-sub-tab="sub-testgen">Sinh Unit Test</button>
               <button class="sub-tab" type="button" data-sub-tab="sub-equiv">Kiểm chứng Refactor</button>
+              <button class="sub-tab" type="button" data-sub-tab="sub-gitmcp">Kiểm chứng Git &amp; MCP</button>
             </div>
           </div>
 
@@ -431,6 +432,89 @@
               </div>
               <div id="equivResultBox" class="mono-box" style="margin-top: 10px;">
                 Nhập mã nguồn Hàm Cũ và Hàm Mới rồi bấm "Kiểm chứng tương đương" để chứng minh toán học bằng DPLL(T).
+              </div>
+            </div>
+          </div>
+
+          <!-- Ngăn con 4: Kiểm chứng Semantic Git Diff & Máy chủ MCP -->
+          <div class="sub-view" id="sub-gitmcp">
+            <div class="split-2">
+              <div class="panel">
+                <div class="panel-head">
+                  <h3>Kiểm chứng thay đổi Git (Semantic Diff)</h3>
+                  <button class="btn btn-primary btn-sm" id="btnRunGitDiff" type="button">
+                    <svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="18" cy="18" r="3"></circle>
+                      <circle cx="6" cy="6" r="3"></circle>
+                      <path d="M13 6h3a2 2 0 0 1 2 2v7"></path>
+                      <line x1="6" y1="9" x2="6" y2="21"></line>
+                    </svg>
+                    Quét thay đổi Git
+                  </button>
+                </div>
+
+                <div class="git-form-grid">
+                  <label class="field">
+                    <span>Đường dẫn kho Git cục bộ</span>
+                    <input type="text" id="gitRepoInput" value="." placeholder="Ví dụ: . hoặc G:\duong\dan\repo" />
+                  </label>
+                  <label class="field">
+                    <span>Phạm vi đối chiếu</span>
+                    <select id="gitDiffMode">
+                      <option value="working" selected>Làm việc (HEAD → hiện tại)</option>
+                      <option value="staged">Đã đưa vào stage (pre-commit)</option>
+                      <option value="range">Khoảng commit (gốc .. đích)</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div class="git-form-grid hidden" id="gitRangeWrap">
+                  <label class="field">
+                    <span>Nhánh / commit gốc</span>
+                    <input type="text" id="gitBaseRef" value="HEAD~1" placeholder="Ví dụ: HEAD~1 hoặc main" />
+                  </label>
+                  <label class="field">
+                    <span>Nhánh / commit đích</span>
+                    <input type="text" id="gitHeadRef" value="HEAD" placeholder="Ví dụ: HEAD" />
+                  </label>
+                </div>
+
+                <label class="chk" style="margin-bottom: 10px;">
+                  <input type="checkbox" id="chkGitStrict" />
+                  <span>Chế độ khắt khe (chặn cả hàm đổi hành vi NON_EQUIVALENT)</span>
+                </label>
+
+                <div id="gitDiffResultBox" class="mono-box">
+                  Chọn đường dẫn kho Git rồi bấm "Quét thay đổi Git" để đối chiếu tương đương ngữ nghĩa và bắt lỗi chia 0 / tràn mảng trước khi commit.
+                </div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-head">
+                  <h3>Máy chủ MCP kết nối Antigravity, Claude &amp; Codex</h3>
+                  <button class="btn btn-sm" id="btnRefreshMcp" type="button">Làm mới MCP</button>
+                </div>
+
+                <div class="mcp-meta-row">
+                  <span class="badge" id="mcpEndpointBadge">HTTP: /mcp</span>
+                  <span class="badge" id="mcpCallCountBadge">0 lượt gọi</span>
+                </div>
+
+                <div class="pg-left" style="margin: 10px 0;">
+                  <select id="mcpClientSelect" aria-label="Chọn ứng dụng AI để lấy cấu hình MCP">
+                    <option value="antigravity" selected>Antigravity (Stdio cục bộ)</option>
+                    <option value="claude">Claude Code / Claude Desktop</option>
+                    <option value="codex">OpenAI Codex CLI (TOML)</option>
+                    <option value="cursor">Cursor (.cursor/mcp.json)</option>
+                    <option value="http">Streamable HTTP (/mcp)</option>
+                  </select>
+                  <button class="btn btn-primary btn-sm" id="btnCopyMcpConfig" type="button">Sao chép cấu hình</button>
+                </div>
+
+                <pre id="mcpConfigViewer" class="mono-pre mcp-config-pre">Đang tải cấu hình kết nối MCP...</pre>
+
+                <h3 style="margin-top: 12px;">Nhật ký lời gọi công cụ MCP gần đây</h3>
+                <div id="mcpLogBox" class="mono-box">Chưa có lượt gọi công cụ MCP nào qua HTTP hoặc Stdio trong phiên này.</div>
               </div>
             </div>
           </div>

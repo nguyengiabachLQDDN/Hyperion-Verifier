@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -22,6 +23,7 @@ from hyperion.corpus.generator import generate_procedural_corpus, load_self_host
 from hyperion.equivalence.prover import prove_equivalence
 from hyperion.frontends.python_lifter import lift_python_source
 from hyperion.frontends.ts_dsl_parser import parse_ts_dsl_source
+from hyperion.gitdiff.verifier import install_pre_commit_hook, verify_git_diff
 from hyperion.hardware.telemetry import (
     HardwareMonitor,
     SafetyGovernor,
@@ -40,7 +42,7 @@ from hyperion.testgen.generator import generate_unit_tests
 
 
 def test_hardware_and_safety_governor() -> None:
-    print("[1/7] Kiểm tra Telemetry phần cứng, chữ ký HANDLE 64-bit & SafetyGovernor...")
+    print("[1/8] Kiểm tra Telemetry phần cứng, chữ ký HANDLE 64-bit & SafetyGovernor...")
     assert set_worker_low_priority() is True
     bindings = get_win32_bindings()
     if os.name == "nt":
@@ -71,7 +73,7 @@ def test_hardware_and_safety_governor() -> None:
 
 
 def test_polyglot_frontends_cfg_and_optimizer() -> None:
-    print("[2/7] Kiểm tra Frontend đa ngôn ngữ (Python + TS/DSL), Unified SSA IR, CFG & Optimizer...")
+    print("[2/8] Kiểm tra Frontend đa ngôn ngữ (Python + TS/DSL), Unified SSA IR, CFG & Optimizer...")
     py_src = """
 def sample_py(x, user_input):
     arr = [1, 2, 3]
@@ -125,7 +127,7 @@ export function sampleTs(a: number, b: number, untrustedPayload: number): number
 
 
 def test_smt_symbolic_dead_branches_and_trace() -> None:
-    print("[3/7] Kiểm tra DPLL(T) SMT, Nhánh Code Chết UNSAT & Trace Replay...")
+    print("[3/8] Kiểm tra DPLL(T) SMT, Nhánh Code Chết UNSAT & Trace Replay...")
     solver = DPLLTSolver(default_lo=-100, default_hi=100)
     x, y = SymVar("x"), SymVar("y")
     sat_res = solver.solve([
@@ -177,7 +179,7 @@ def vuln_div_and_oob(k, user_input):
 
 
 def test_testgen_equivalence_and_mutant_killer() -> None:
-    print("[4/7] Kiểm tra Sinh Unit Test (pytest/vitest/jest), Kiểm chứng Tương đương & Diệt Mutant...")
+    print("[4/8] Kiểm tra Sinh Unit Test (pytest/vitest/jest), Kiểm chứng Tương đương & Diệt Mutant...")
     src_gate = "def gate(x):\n    if x > 10:\n        return 100\n    return 0\n"
     fn_gate = lift_python_source(src_gate).functions[0]
     optimize_function_ssa(fn_gate)
@@ -210,7 +212,7 @@ def test_testgen_equivalence_and_mutant_killer() -> None:
 
 
 def test_in_memory_mutation_engine() -> None:
-    print("[5/7] Kiểm tra Động cơ Đột biến trên RAM & IRInterpreter...")
+    print("[5/8] Kiểm tra Động cơ Đột biến trên RAM & IRInterpreter...")
     src = """
 def arith_kernel(a, b):
     if a > b:
@@ -227,7 +229,7 @@ def arith_kernel(a, b):
 
 
 def test_corpus_and_multiprocessing_orchestrator() -> None:
-    print("[6/7] Kiểm tra 3 Nguồn Corpus, Điều phối Đa nhân & Bảng xếp hạng SQLite...")
+    print("[6/8] Kiểm tra 3 Nguồn Corpus, Điều phối Đa nhân & Bảng xếp hạng SQLite...")
     assert len(load_self_host_corpus(max_files=10)) >= 3
     assert len(generate_procedural_corpus(scale_factor=2, seed=42)) >= 6
 
@@ -253,7 +255,7 @@ def test_corpus_and_multiprocessing_orchestrator() -> None:
 
 
 def test_http_server_and_all_new_apis() -> None:
-    print("[7/7] Kiểm tra Máy chủ HTTP REST API & Toàn bộ Endpoint Mới...")
+    print("[7/8] Kiểm tra Máy chủ HTTP REST API & Streamable HTTP /mcp...")
     srv, port = create_server(host="127.0.0.1", preferred_port=18765)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -313,10 +315,145 @@ def test_http_server_and_all_new_apis() -> None:
         })
         assert tr["outcome"]["status"] == "TRAP"
         assert len(tr["trace_steps"]) >= 1
+
+        # Kiểm tra Streamable HTTP /mcp và /api/mcp-info
+        mcp_init = post_json("/mcp", {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}},
+        })
+        assert mcp_init["result"]["serverInfo"]["name"] == "hyperion-verifier"
+
+        mcp_tools = post_json("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        tool_names = {t["name"] for t in mcp_tools["result"]["tools"]}
+        assert len(tool_names) == 7 and "hyperion_verify_git_diff" in tool_names
+
+        mcp_call = post_json("/mcp", {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "hyperion_verify_refactor",
+                "arguments": {"old_code": "def f(x):\n    return x + x\n", "new_code": "def f(x):\n    return x * 2\n", "language": "python"},
+            },
+        })
+        assert mcp_call["result"]["isError"] is False
+        assert mcp_call["result"]["structuredContent"]["equivalent"] is True
+
+        with urllib.request.urlopen(f"{base}/api/mcp-info", timeout=5) as resp:
+            assert resp.status == 200
+            info = json.loads(resp.read().decode("utf-8"))
+            assert info["total_calls"] >= 1
+            assert "antigravity" in info["configs"] and "codex" in info["configs"]
     finally:
         srv.shutdown()
         srv.server_close()
-    print("   PASS: Tất cả 5 endpoint phân tích thực chiến phản hồi chính xác.")
+    print("   PASS: Tất cả endpoint phân tích & Streamable HTTP /mcp phản hồi chính xác.")
+
+
+def test_mcp_stdio_and_semantic_git_diff() -> None:
+    print("[8/8] Kiểm tra Semantic Git Diff (Smart/Strict Gate), Pre-Commit Hook & MCP Stdio...")
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+
+        def git(*args: str) -> None:
+            p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+            assert p.returncode == 0
+
+        git("init")
+        git("config", "user.email", "test@hyperion.local")
+        git("config", "user.name", "HyperionTest")
+
+        mod_file = repo / "calc.py"
+        mod_file.write_text(
+            "def double_val(x):\n"
+            "    return x + x\n\n"
+            "def clamp_val(x):\n"
+            "    if x > 10:\n"
+            "        return 10\n"
+            "    return x\n",
+            encoding="utf-8",
+        )
+        git("add", "calc.py")
+        git("commit", "-m", "init")
+
+        # Sửa: double_val tương đương, clamp_val đổi hành vi (NON_EQUIVALENT), thêm safe_only
+        mod_file.write_text(
+            "def double_val(x):\n"
+            "    return x * 2\n\n"
+            "def clamp_val(x):\n"
+            "    if x >= 10:\n"
+            "        return 9\n"
+            "    return x\n",
+            encoding="utf-8",
+        )
+        res_smart = verify_git_diff(str(repo), mode="working", strict=False)
+        assert res_smart["ok"] is True
+        assert res_smart["totals"]["equivalent"] == 1
+        assert res_smart["totals"]["non_equivalent"] == 1
+        assert res_smart["totals"]["critical_bugs"] == 0
+        assert res_smart["passed"] is True  # Smart Gate cảnh báo đổi hành vi nhưng không chặn
+
+        res_strict = verify_git_diff(str(repo), mode="working", strict=True)
+        assert res_strict["passed"] is False  # Strict Gate chặn đổi hành vi
+
+        # Thêm lỗi chia 0 nghiêm trọng -> Smart Gate phải chặn
+        mod_file.write_text(
+            "def double_val(x):\n"
+            "    return 100 // (x - 5)\n",
+            encoding="utf-8",
+        )
+        res_bug = verify_git_diff(str(repo), mode="working", strict=False)
+        assert res_bug["totals"]["critical_bugs"] >= 1
+        assert res_bug["passed"] is False
+
+        # Cài đặt pre-commit hook
+        hook_res = install_pre_commit_hook(str(repo), strict=False)
+        assert hook_res["ok"] is True
+        hook_path = Path(hook_res["hook_path"])
+        assert hook_path.exists() and "HYPERION_PRE_COMMIT_HOOK" in hook_path.read_text(encoding="utf-8")
+
+        # Kiểm tra MCP Stdio subprocess thật (`python main.py --mcp`)
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "main.py"), "--mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "hyperion_verify_git_diff", "arguments": {"repo_path": str(repo), "mode": "working"}},
+                },
+                {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "hyperion://status"}},
+            ]
+            for r in reqs:
+                proc.stdin.write((json.dumps(r) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            proc.stdin.close()
+
+            raw_out = proc.stdout.read().decode("utf-8")
+            proc.wait(timeout=15)
+            assert proc.returncode == 0, f"MCP stdio exited {proc.returncode}: {proc.stderr.read().decode('utf-8', 'ignore')}"
+            lines = [json.loads(ln) for ln in raw_out.splitlines() if ln.strip()]
+            assert len(lines) == 4, f"Expected 4 JSON-RPC replies (excluding notification), got {len(lines)}"
+            assert lines[0]["result"]["serverInfo"]["name"] == "hyperion-verifier"
+            assert len(lines[1]["result"]["tools"]) == 7
+            assert lines[2]["result"]["structuredContent"]["passed"] is False
+            assert lines[2]["result"]["structuredContent"]["totals"]["critical_bugs"] >= 1
+            assert "hyperion-verifier" in lines[3]["result"]["contents"][0]["text"]
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    print("   PASS: Semantic Git Diff (Smart/Strict Gate), Pre-Commit Hook & MCP Stdio đạt chuẩn.")
 
 
 def main() -> int:
@@ -328,8 +465,9 @@ def main() -> int:
     test_in_memory_mutation_engine()
     test_corpus_and_multiprocessing_orchestrator()
     test_http_server_and_all_new_apis()
+    test_mcp_stdio_and_semantic_git_diff()
     dt = time.perf_counter() - t0
-    print(f"\nHOÀN TẤT: TOÀN BỘ 7 BỘ KIỂM THỬ HYPERION ĐẠT CHUẨN trong {dt:.2f} giây.")
+    print(f"\nHOÀN TẤT: TOÀN BỘ 8 BỘ KIỂM THỬ HYPERION ĐẠT CHUẨN trong {dt:.2f} giây.")
     return 0
 
 

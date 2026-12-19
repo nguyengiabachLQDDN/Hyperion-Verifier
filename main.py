@@ -14,10 +14,12 @@ from hyperion.config import RunConfig, SafetyConfig
 from hyperion.equivalence.prover import prove_equivalence
 from hyperion.frontends.python_lifter import lift_python_source
 from hyperion.frontends.ts_dsl_parser import parse_ts_dsl_source
+from hyperion.gitdiff.verifier import install_pre_commit_hook, verify_git_diff
 from hyperion.hardware.telemetry import set_worker_low_priority
 from hyperion.ir.cfg import compute_cfg_analysis
 from hyperion.ir.optimizer import optimize_function_ssa
 from hyperion.ir.ssa import IRModule
+from hyperion.mcp.server import generate_mcp_config, run_stdio_server
 from hyperion.mutation.engine import IRInterpreter, kill_surviving_mutants
 from hyperion.orchestrator.coordinator import HyperionOrchestrator
 from hyperion.server.app import _append_killer_witness_tests, create_server
@@ -232,6 +234,61 @@ def run_trace_replay_cli(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_verify_git_diff_cli(args: argparse.Namespace) -> int:
+    mode = "staged" if args.staged else ("range" if args.head else "working")
+    res = verify_git_diff(
+        repo_path=args.repo,
+        mode=mode,
+        base_ref=args.base,
+        head_ref=args.head,
+        strict=args.strict,
+    )
+    if args.json_out:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif args.markdown:
+        print(res.get("markdown_report") or res.get("summary", ""))
+    else:
+        print("=== KIỂM CHỨNG SEMANTIC GIT DIFF (HYPERION) ===")
+        print(f"Kho mã nguồn : {res.get('repo_path')}")
+        print(f"Phạm vi diff : {res.get('diff_spec')}")
+        print(f"Kết luận     : {res.get('summary')}")
+        for w in res.get("warnings", []):
+            print(f"  [CẢNH BÁO] {w}")
+        for item in res.get("functions", []):
+            print(
+                f"  - {item['file']} :: {item['function']} -> {item['semantic_status']} "
+                f"(lỗi={len(item.get('critical_bugs', []))}, nhánh chết={len(item.get('dead_branches', []))})"
+            )
+            if item.get("counterexample"):
+                print(f"      Phản ví dụ lệch: {json.dumps(item['counterexample'], ensure_ascii=False)}")
+            for bug in item.get("critical_bugs", [])[:3]:
+                print(f"      [{bug['kind']}] Dòng {bug['line']}: {bug['description']} | Đầu vào: {bug.get('inputs', {})}")
+    if not res.get("ok"):
+        return 1
+    return 0 if res.get("passed") else 2
+
+
+def run_install_hook_cli(args: argparse.Namespace) -> int:
+    res = install_pre_commit_hook(args.install_hook, strict=args.strict, force=args.force)
+    if args.json_out:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif res.get("ok"):
+        print(f"[HYPERION] {res['message']}")
+    else:
+        print(f"[HYPERION LỖI] {res.get('error', 'Không thể cài hook.')}", file=sys.stderr)
+    return 0 if res.get("ok") else 1
+
+
+def run_print_mcp_config_cli(args: argparse.Namespace) -> int:
+    cfg = generate_mcp_config(args.print_mcp_config, port=args.port)
+    if args.json_out:
+        print(json.dumps(cfg, indent=2, ensure_ascii=False))
+    else:
+        print(f"# Cấu hình HYPERION MCP cho {cfg['title']}")
+        print(cfg["snippet"])
+    return 0
+
+
 def run_cli_mode(args: argparse.Namespace) -> int:
     safety = SafetyConfig(
         max_workers=args.workers,
@@ -326,14 +383,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--trace-replay", default="", metavar="FILE", help="Tua từng bước đường chạy thực thi trên SSA IR")
     p.add_argument("--inputs", default="{}", help="Chuỗi JSON tham số đầu vào cho --trace-replay")
     p.add_argument("--lang", default="", choices=["", "python", "typescript"], help="Ngôn ngữ mã nguồn (tự nhận diện nếu bỏ trống)")
+
+    # Nhóm lệnh MCP Server & Semantic Git Diff Guardrail
+    p.add_argument("--mcp", action="store_true", help="Chạy máy chủ MCP chuẩn JSON-RPC 2.0 qua stdio (cho Antigravity, Claude Code, Codex, Cursor)")
+    p.add_argument("--verify-git-diff", action="store_true", help="Kiểm chứng ngữ nghĩa các hàm bị sửa trong git diff")
+    p.add_argument("--repo", default=".", help="Đường dẫn kho Git cho --verify-git-diff (mặc định: .)")
+    p.add_argument("--staged", action="store_true", help="Chỉ quét các tệp đã stage (dùng cho git pre-commit hook)")
+    p.add_argument("--base", default="HEAD", help="Commit/nhánh gốc khi so sánh khoảng commit")
+    p.add_argument("--head", default="", help="Commit/nhánh đích khi so sánh khoảng commit (bỏ trống để so với working tree)")
+    p.add_argument("--strict", action="store_true", help="Chế độ khắt khe: chặn luôn các hàm đổi hành vi (NON_EQUIVALENT)")
+    p.add_argument("--markdown", action="store_true", help="Xuất báo cáo Semantic Git Diff dạng Markdown PR")
+    p.add_argument("--install-hook", default="", metavar="REPO", help="Cài đặt portable .git/hooks/pre-commit vào kho Git chỉ định")
+    p.add_argument("--force", action="store_true", help="Ghi đè pre-commit hook sẵn có khi dùng --install-hook")
+    p.add_argument(
+        "--print-mcp-config",
+        default="",
+        choices=["", "antigravity", "claude", "codex", "cursor", "http"],
+        help="In đoạn cấu hình MCP sẵn sàng dán cho Antigravity, Claude, Codex, Cursor hoặc HTTP",
+    )
     return p
 
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
-    _configure_utf8_io()
     parser = build_arg_parser()
     parsed_args = parser.parse_args()
+    if parsed_args.mcp:
+        raise SystemExit(run_stdio_server())
+    _configure_utf8_io()
+    if parsed_args.print_mcp_config:
+        raise SystemExit(run_print_mcp_config_cli(parsed_args))
+    if parsed_args.install_hook:
+        raise SystemExit(run_install_hook_cli(parsed_args))
+    if parsed_args.verify_git_diff:
+        raise SystemExit(run_verify_git_diff_cli(parsed_args))
     if parsed_args.gen_tests:
         raise SystemExit(run_gen_tests_cli(parsed_args))
     if parsed_args.prove_equiv:

@@ -520,6 +520,7 @@ class HyperionStudio {
   private traceIndex = 0;
   private sse: EventSource | null = null;
   private lastTelemetryHistory: any[] = [];
+  private mcpInfo: any = null;
 
   constructor() {
     this.cfgRenderer = new CfgRenderer($<HTMLCanvasElement>("cfgCanvas"));
@@ -530,6 +531,7 @@ class HyperionStudio {
     this.loadEquivalenceSamples();
     this.refreshStatusOnce();
     this.refreshLeaderboard();
+    this.refreshMcpInfo();
     setTimeout(() => this.connectSSE(), 3500);
   }
 
@@ -652,6 +654,15 @@ class HyperionStudio {
     $("btnTraceNext").addEventListener("click", () => this.stepTrace(1));
     $("btnTraceReset").addEventListener("click", () => this.setTraceStep(0));
     $("btnRunTraceReplay").addEventListener("click", () => this.runTraceReplayUI());
+
+    $("btnRunGitDiff")?.addEventListener("click", () => this.runGitDiffUI());
+    $("btnRefreshMcp")?.addEventListener("click", () => this.refreshMcpInfo());
+    $("btnCopyMcpConfig")?.addEventListener("click", () => this.copyMcpConfig());
+    $("mcpClientSelect")?.addEventListener("change", () => this.renderMcpConfig());
+    $("gitDiffMode")?.addEventListener("change", (e) => {
+      const mode = (e.target as HTMLSelectElement).value;
+      $("gitRangeWrap")?.classList.toggle("hidden", mode !== "range");
+    });
 
     $<HTMLSelectElement>("testFrameworkSelect").addEventListener("change", () => this.renderGeneratedTestsView());
     $<HTMLInputElement>("chkShowDead").addEventListener("change", (e) => {
@@ -1211,6 +1222,112 @@ class HyperionStudio {
       `;
       tbody.appendChild(tr);
     });
+  }
+
+  private async refreshMcpInfo(): Promise<void> {
+    try {
+      const res = await fetch("/api/mcp-info");
+      if (!res.ok) return;
+      this.mcpInfo = await res.json();
+      const ep = $("mcpEndpointBadge");
+      const cnt = $("mcpCallCountBadge");
+      if (ep) ep.textContent = `HTTP: ${this.mcpInfo.http_endpoint || "/mcp"}`;
+      if (cnt) cnt.textContent = `${this.mcpInfo.total_calls ?? 0} lượt gọi`;
+      this.renderMcpConfig();
+      const logBox = $("mcpLogBox");
+      if (logBox) {
+        const calls = this.mcpInfo.recent_calls || [];
+        if (!calls.length) {
+          logBox.textContent = "Chưa có lượt gọi công cụ MCP nào qua HTTP hoặc Stdio trong phiên này.";
+        } else {
+          logBox.textContent = calls
+            .map(
+              (c: any) =>
+                `[${c.timestamp}] (${c.transport}) ${c.tool} — ${c.ok ? "THÀNH CÔNG" : "LỖI"} (${c.duration_ms}ms)\n  ${c.summary}`
+            )
+            .join("\n\n");
+        }
+      }
+    } catch {
+      // Bỏ qua lỗi mạng tạm thời
+    }
+  }
+
+  private renderMcpConfig(): void {
+    const viewer = $("mcpConfigViewer");
+    const sel = $<HTMLSelectElement>("mcpClientSelect");
+    if (!viewer || !sel || !this.mcpInfo?.configs) return;
+    const key = sel.value || "antigravity";
+    const entry = this.mcpInfo.configs[key] || this.mcpInfo.configs.antigravity;
+    if (entry) {
+      viewer.textContent = `# ${entry.title}\n${entry.snippet}`;
+    }
+  }
+
+  private async copyMcpConfig(): Promise<void> {
+    const viewer = $("mcpConfigViewer");
+    const btn = $("btnCopyMcpConfig");
+    if (!viewer) return;
+    const text = viewer.textContent || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      if (btn) {
+        btn.textContent = "Đã sao chép";
+        setTimeout(() => { btn.textContent = "Sao chép cấu hình"; }, 1400);
+      }
+    } catch {
+      if (btn) btn.textContent = "Không sao chép được";
+    }
+  }
+
+  private async runGitDiffUI(): Promise<void> {
+    const box = $("gitDiffResultBox");
+    if (!box) return;
+    box.textContent = "Đang quét thay đổi Git và chạy bộ giải DPLL(T)...";
+    const payload = {
+      repo_path: ($<HTMLInputElement>("gitRepoInput")?.value || ".").trim(),
+      mode: $<HTMLSelectElement>("gitDiffMode")?.value || "working",
+      base_ref: ($<HTMLInputElement>("gitBaseRef")?.value || "HEAD~1").trim(),
+      head_ref: ($<HTMLInputElement>("gitHeadRef")?.value || "HEAD").trim(),
+      strict: Boolean($<HTMLInputElement>("chkGitStrict")?.checked),
+    };
+    try {
+      const res = await fetch("/api/git-diff", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        box.textContent = `Lỗi kiểm chứng Git: ${data.error || data.summary || "Không thể đọc kho Git."}`;
+        return;
+      }
+      const lines = [
+        `Kết luận: ${data.summary}`,
+        `Phạm vi : ${data.diff_spec} | Kho: ${data.repo_path}`,
+        "",
+      ];
+      for (const w of data.warnings || []) {
+        lines.push(`[Cảnh báo] ${w}`);
+      }
+      for (const f of data.functions || []) {
+        lines.push(
+          `• ${f.file} :: ${f.function} [${f.semantic_status}] — lỗi: ${(f.critical_bugs || []).length}, nhánh chết: ${(f.dead_branches || []).length}`
+        );
+        if (f.counterexample) {
+          lines.push(`    Phản ví dụ lệch: ${JSON.stringify(f.counterexample)}`);
+        }
+        for (const b of (f.critical_bugs || []).slice(0, 3)) {
+          lines.push(`    [${b.kind}] Dòng ${b.line}: ${b.description} | Đầu vào: ${JSON.stringify(b.inputs)}`);
+        }
+      }
+      if (!(data.functions || []).length) {
+        lines.push("Không có hàm Python hoặc TypeScript nào thay đổi trong phạm vi đã chọn.");
+      }
+      box.textContent = lines.join("\n");
+    } catch (err) {
+      box.textContent = `Lỗi kết nối khi quét Git Diff: ${String(err)}`;
+    }
   }
 
   private escapeHtml(s: string): string {

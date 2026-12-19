@@ -941,9 +941,29 @@ html, body {
   padding: 6px 0;
 }
 
+.git-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.mcp-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.mcp-config-pre {
+  min-height: 150px;
+  max-height: 220px;
+}
+
 @media (max-width: 1080px) {
   .workspace { grid-template-columns: 1fr; }
   .sidebar { border-right: none; border-bottom: 1px solid var(--border); }
   .hero-telemetry { grid-template-columns: 1fr; }
   .split-2 { grid-template-columns: 1fr; }
+  .git-form-grid { grid-template-columns: 1fr; }
 }
