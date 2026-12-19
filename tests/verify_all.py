@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from hyperion.analysis.abstract_interp import run_abstract_interpretation
+from hyperion.autofix import synthesize_verified_patch
 from hyperion.config import RunConfig, SafetyConfig
 from hyperion.corpus.generator import generate_procedural_corpus, load_self_host_corpus
 from hyperion.equivalence.prover import prove_equivalence
@@ -34,6 +35,7 @@ from hyperion.ir.cfg import compute_cfg_analysis
 from hyperion.ir.optimizer import optimize_function_ssa
 from hyperion.mutation.engine import kill_surviving_mutants, run_mutation_testing
 from hyperion.orchestrator.coordinator import HyperionOrchestrator
+from hyperion.security import build_sarif_report, scan_project_security
 from hyperion.server.app import create_server
 from hyperion.solver.dpll_smt import DPLLTSolver, SymBinOp, SymConst, SymVar
 from hyperion.storage.db import LeaderboardDB
@@ -42,7 +44,7 @@ from hyperion.testgen.generator import generate_unit_tests
 
 
 def test_hardware_and_safety_governor() -> None:
-    print("[1/8] Kiểm tra Telemetry phần cứng, chữ ký HANDLE 64-bit & SafetyGovernor...")
+    print("[1/10] Kiểm tra Telemetry phần cứng, chữ ký HANDLE 64-bit & SafetyGovernor...")
     assert set_worker_low_priority() is True
     bindings = get_win32_bindings()
     if os.name == "nt":
@@ -73,7 +75,7 @@ def test_hardware_and_safety_governor() -> None:
 
 
 def test_polyglot_frontends_cfg_and_optimizer() -> None:
-    print("[2/8] Kiểm tra Frontend đa ngôn ngữ (Python + TS/DSL), Unified SSA IR, CFG & Optimizer...")
+    print("[2/10] Kiểm tra Frontend đa ngôn ngữ (Python + TS/DSL), Unified SSA IR, CFG & Optimizer...")
     py_src = """
 def sample_py(x, user_input):
     arr = [1, 2, 3]
@@ -127,7 +129,7 @@ export function sampleTs(a: number, b: number, untrustedPayload: number): number
 
 
 def test_smt_symbolic_dead_branches_and_trace() -> None:
-    print("[3/8] Kiểm tra DPLL(T) SMT, Nhánh Code Chết UNSAT & Trace Replay...")
+    print("[3/10] Kiểm tra DPLL(T) SMT, Nhánh Code Chết UNSAT & Trace Replay...")
     solver = DPLLTSolver(default_lo=-100, default_hi=100)
     x, y = SymVar("x"), SymVar("y")
     sat_res = solver.solve([
@@ -179,7 +181,7 @@ def vuln_div_and_oob(k, user_input):
 
 
 def test_testgen_equivalence_and_mutant_killer() -> None:
-    print("[4/8] Kiểm tra Sinh Unit Test (pytest/vitest/jest), Kiểm chứng Tương đương & Diệt Mutant...")
+    print("[4/10] Kiểm tra Sinh Unit Test (pytest/vitest/jest), Kiểm chứng Tương đương & Diệt Mutant...")
     src_gate = "def gate(x):\n    if x > 10:\n        return 100\n    return 0\n"
     fn_gate = lift_python_source(src_gate).functions[0]
     optimize_function_ssa(fn_gate)
@@ -212,7 +214,7 @@ def test_testgen_equivalence_and_mutant_killer() -> None:
 
 
 def test_in_memory_mutation_engine() -> None:
-    print("[5/8] Kiểm tra Động cơ Đột biến trên RAM & IRInterpreter...")
+    print("[5/10] Kiểm tra Động cơ Đột biến trên RAM & IRInterpreter...")
     src = """
 def arith_kernel(a, b):
     if a > b:
@@ -229,7 +231,7 @@ def arith_kernel(a, b):
 
 
 def test_corpus_and_multiprocessing_orchestrator() -> None:
-    print("[6/8] Kiểm tra 3 Nguồn Corpus, Điều phối Đa nhân & Bảng xếp hạng SQLite...")
+    print("[6/10] Kiểm tra 3 Nguồn Corpus, Điều phối Đa nhân & Bảng xếp hạng SQLite...")
     assert len(load_self_host_corpus(max_files=10)) >= 3
     assert len(generate_procedural_corpus(scale_factor=2, seed=42)) >= 6
 
@@ -255,7 +257,7 @@ def test_corpus_and_multiprocessing_orchestrator() -> None:
 
 
 def test_http_server_and_all_new_apis() -> None:
-    print("[7/8] Kiểm tra Máy chủ HTTP REST API & Streamable HTTP /mcp...")
+    print("[7/10] Kiểm tra Máy chủ HTTP REST API & Streamable HTTP /mcp...")
     srv, port = create_server(host="127.0.0.1", preferred_port=18765)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -327,7 +329,7 @@ def test_http_server_and_all_new_apis() -> None:
 
         mcp_tools = post_json("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tool_names = {t["name"] for t in mcp_tools["result"]["tools"]}
-        assert len(tool_names) == 7 and "hyperion_verify_git_diff" in tool_names
+        assert len(tool_names) == 9 and {"hyperion_verify_git_diff", "hyperion_auto_patch", "hyperion_scan_sarif"}.issubset(tool_names)
 
         mcp_call = post_json("/mcp", {
             "jsonrpc": "2.0",
@@ -353,7 +355,7 @@ def test_http_server_and_all_new_apis() -> None:
 
 
 def test_mcp_stdio_and_semantic_git_diff() -> None:
-    print("[8/8] Kiểm tra Semantic Git Diff (Smart/Strict Gate), Pre-Commit Hook & MCP Stdio...")
+    print("[8/10] Kiểm tra Semantic Git Diff (Smart/Strict Gate), Pre-Commit Hook & MCP Stdio...")
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
 
@@ -446,7 +448,7 @@ def test_mcp_stdio_and_semantic_git_diff() -> None:
             lines = [json.loads(ln) for ln in raw_out.splitlines() if ln.strip()]
             assert len(lines) == 4, f"Expected 4 JSON-RPC replies (excluding notification), got {len(lines)}"
             assert lines[0]["result"]["serverInfo"]["name"] == "hyperion-verifier"
-            assert len(lines[1]["result"]["tools"]) == 7
+            assert len(lines[1]["result"]["tools"]) == 9
             assert lines[2]["result"]["structuredContent"]["passed"] is False
             assert lines[2]["result"]["structuredContent"]["totals"]["critical_bugs"] >= 1
             assert "hyperion-verifier" in lines[3]["result"]["contents"][0]["text"]
@@ -454,6 +456,288 @@ def test_mcp_stdio_and_semantic_git_diff() -> None:
             if proc.poll() is None:
                 proc.kill()
     print("   PASS: Semantic Git Diff (Smart/Strict Gate), Pre-Commit Hook & MCP Stdio đạt chuẩn.")
+
+
+def test_cegis_verified_auto_patch() -> None:
+    print("[9/10] Kiểm tra CEGIS Verified Auto-Patch (Python & TypeScript) + CLI --auto-patch...")
+    cases = [
+        (
+            "py_div",
+            "python",
+            "def safe_ratio(a, b):\n    return a // b\n",
+            "DIV_BY_ZERO",
+        ),
+        (
+            "py_oob",
+            "python",
+            "def fetch_item(idx):\n    arr = [10, 20, 30, 40]\n    return arr[idx]\n",
+            "BUFFER_OOB",
+        ),
+        (
+            "py_taint",
+            "python",
+            "def run_user_cmd(user_input):\n    tok = read_packet(user_input)\n    sql_query(tok)\n    return 1\n",
+            "TAINT_REACHABLE",
+        ),
+        (
+            "py_assert",
+            "python",
+            "def check_val(x):\n    assert x != 7, 'bad_7'\n    return x + 1\n",
+            "ASSERTION_VIOLATION",
+        ),
+        (
+            "py_multi",
+            "python",
+            "def multi_bug(k, idx):\n    buf = [1, 2, 3]\n    v = buf[idx]\n    return v + (100 // (k - 2))\n",
+            "COMBINED",
+        ),
+        (
+            "ts_div",
+            "typescript",
+            "export function divTs(a: number, b: number): number {\n    return a / b;\n}\n",
+            "DIV_BY_ZERO",
+        ),
+        (
+            "ts_oob",
+            "typescript",
+            "export function oobTs(idx: number): number {\n    let buf = [10, 20, 30];\n    return buf[idx];\n}\n",
+            "BUFFER_OOB",
+        ),
+    ]
+
+    for label, lang, src, expected_tag in cases:
+        res = synthesize_verified_patch(src, language=lang)
+        assert res["ok"] is True, f"{label}: expected ok=True, got {res}"
+        assert res["status"] == "PATCHED_VERIFIED", f"{label}: expected PATCHED_VERIFIED, got {res['status']} ({res['summary']})"
+        bp = res["best_patch"]
+        assert bp is not None, f"{label}: missing best_patch"
+        assert bp["verified"] is True, f"{label}: patch not verified"
+        assert bp["remaining_bugs"] == [], f"{label}: remaining bugs {bp['remaining_bugs']}"
+        assert bp["new_bugs_introduced"] == 0, f"{label}: new bugs {bp['new_bugs_introduced']}"
+        assert bp["preserved_safe_cases"] >= 1, f"{label}: expected preserved_safe_cases >= 1, got {bp['preserved_safe_cases']}"
+        assert bp["unified_diff"].strip() != "", f"{label}: empty unified_diff"
+        assert "proof_certificate" in bp and bp["proof_certificate"]["target_bugs_after"] == 0
+        if expected_tag == "COMBINED":
+            orig_kinds = {b["kind"] for b in res["original_bugs"]}
+            assert {"DIV_BY_ZERO", "BUFFER_OOB"}.issubset(orig_kinds), f"{label}: expected both bugs, got {orig_kinds}"
+        else:
+            orig_kinds = {b["kind"] for b in res["original_bugs"]}
+            assert expected_tag in orig_kinds, f"{label}: expected {expected_tag} in {orig_kinds}"
+
+    clean_res = synthesize_verified_patch("def add_one(x):\n    return x + 1\n", language="python")
+    assert clean_res["ok"] is True
+    assert clean_res["status"] == "ALREADY_CLEAN"
+    assert clean_res["verified_patches"] == []
+    assert clean_res["best_patch"] is None
+
+    # CLI --auto-patch
+    with tempfile.TemporaryDirectory() as tmp:
+        bug_file = Path(tmp) / "div_bug.py"
+        bug_file.write_text("def compute(a, b):\n    return a // b\n", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "main.py"), "--auto-patch", str(bug_file), "--lang", "python", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+        )
+        assert proc.returncode == 0, f"CLI --auto-patch failed: {proc.stderr}"
+        cli_data = json.loads(proc.stdout)
+        assert cli_data["status"] == "PATCHED_VERIFIED"
+        assert cli_data["best_patch"]["verified"] is True
+        assert cli_data["best_patch"]["unified_diff"].strip() != ""
+    print(f"   PASS: {len(cases)} ca vá lỗi (Python & TS, cả combined_fix), ALREADY_CLEAN & CLI --auto-patch đạt chuẩn.")
+
+
+def test_interprocedural_security_sarif_rest_mcp() -> None:
+    print("[10/10] Kiểm tra Inter-Procedural Taint, SARIF 2.1.0, REST API, MCP 9 tools & Prompt...")
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        (repo / "db.py").write_text(
+            "def run_sql(query):\n"
+            "    sql_query(query)\n"
+            "    return 1\n",
+            encoding="utf-8",
+        )
+        (repo / "service.py").write_text(
+            "from db import run_sql\n\n"
+            "def build_query(raw):\n"
+            "    return run_sql(raw)\n\n"
+            "def build_safe_query(raw):\n"
+            "    cleaned = sanitize(raw)\n"
+            "    return run_sql(cleaned)\n",
+            encoding="utf-8",
+        )
+        (repo / "api.py").write_text(
+            "from service import build_query, build_safe_query\n\n"
+            "def handle_req(user_input):\n"
+            "    data = read_packet(user_input)\n"
+            "    return build_query(data)\n\n"
+            "def handle_safe_req(user_input):\n"
+            "    data = read_packet(user_input)\n"
+            "    return build_safe_query(data)\n\n"
+            "def cycle_a(n):\n"
+            "    if n <= 0:\n"
+            "        return 0\n"
+            "    return cycle_b(n - 1)\n\n"
+            "def cycle_b(n):\n"
+            "    return cycle_a(n - 1)\n",
+            encoding="utf-8",
+        )
+        (repo / "store.ts").write_text(
+            "export function execStore(q: number): number {\n"
+            "    sqlExec(q, 1);\n"
+            "    return 1;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (repo / "logic.ts").write_text(
+            "export function prepareStore(p: number): number {\n"
+            "    return execStore(p);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (repo / "controller.ts").write_text(
+            "export function handleApi(untrustedPayload: number): number {\n"
+            "    return prepareStore(untrustedPayload);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        scan = scan_project_security(str(repo), max_files=30, include_tests=False)
+        assert scan["ok"] is True
+        assert scan["files_scanned"] >= 6
+        assert scan["stats"]["multi_hop_flows"] >= 1
+        findings = scan["findings"]
+        py_multihop = [
+            f for f in findings
+            if any("api.py:handle_req" in step for step in f.get("call_chain", []))
+            and any("service.py:build_query" in step for step in f.get("call_chain", []))
+            and any("db.py:run_sql" in step for step in f.get("call_chain", []))
+        ]
+        assert py_multihop, f"Expected 3-hop chain api.py:handle_req -> service.py:build_query -> db.py:run_sql, got {findings}"
+        assert py_multihop[0]["hops"] >= 3
+
+        safe_flagged = [
+            f for f in findings
+            if "handle_safe_req" in str(f.get("call_chain", []))
+            or "build_safe_query" in str(f.get("call_chain", []))
+            or f.get("function") in ("handle_safe_req", "build_safe_query")
+        ]
+        assert not safe_flagged, f"Sanitized safe flow must NOT be flagged, got {safe_flagged}"
+
+        sarif = build_sarif_report(scan)
+        assert sarif["version"] == "2.1.0"
+        assert len(sarif["runs"]) == 1
+        run0 = sarif["runs"][0]
+        assert len(run0["results"]) >= 1
+        assert any(r.get("codeFlows") for r in run0["results"]), "Expected codeFlows in SARIF results"
+        all_tags = [
+            tag
+            for rule in run0["tool"]["driver"]["rules"]
+            for tag in rule.get("properties", {}).get("tags", [])
+        ]
+        assert any(t.startswith("CWE-") or "cwe-" in t.lower() for t in all_tags), f"Expected CWE tags, got {all_tags}"
+
+        # Live ThreadingHTTPServer checks for new endpoints + MCP 9 tools + prompt
+        srv, port = create_server(host="127.0.0.1", preferred_port=18766)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+
+            def post_raw(path: str, payload: dict) -> tuple[bytes, dict]:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    assert r.status == 200
+                    return r.read(), {k.lower(): v for k, v in r.headers.items()}
+
+            def post_json(path: str, payload: dict) -> dict:
+                raw, _ = post_raw(path, payload)
+                return json.loads(raw.decode("utf-8"))
+
+            ap_res = post_json("/api/auto-patch", {
+                "language": "python",
+                "code": "def f(a, b):\n    return a // b\n",
+            })
+            assert ap_res["status"] == "PATCHED_VERIFIED"
+            assert ap_res["best_patch"]["verified"] is True
+
+            sec_res = post_json("/api/security-scan", {
+                "target_path": str(repo),
+                "max_files": 30,
+                "include_tests": False,
+                "include_sarif": True,
+            })
+            assert sec_res["ok"] is True
+            assert sec_res["sarif"]["version"] == "2.1.0"
+
+            sarif_raw, sarif_hdrs = post_raw("/api/security-scan/sarif", {
+                "target_path": str(repo),
+                "max_files": 30,
+                "include_tests": False,
+            })
+            assert "application/sarif+json" in sarif_hdrs.get("content-type", "")
+            assert "hyperion-report.sarif.json" in sarif_hdrs.get("content-disposition", "")
+            sarif_http = json.loads(sarif_raw.decode("utf-8"))
+            assert sarif_http["version"] == "2.1.0" and len(sarif_http["runs"][0]["results"]) >= 1
+
+            mcp_tools = post_json("/mcp", {"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})
+            tool_names = {tool["name"] for tool in mcp_tools["result"]["tools"]}
+            assert len(tool_names) == 9, f"Expected 9 MCP tools, got {len(tool_names)}: {tool_names}"
+            assert {"hyperion_auto_patch", "hyperion_scan_sarif"}.issubset(tool_names)
+
+            mcp_prompts = post_json("/mcp", {"jsonrpc": "2.0", "id": 11, "method": "prompts/list", "params": {}})
+            prompt_names = {p["name"] for p in mcp_prompts["result"]["prompts"]}
+            assert "auto_fix_verified" in prompt_names, f"Expected auto_fix_verified prompt, got {prompt_names}"
+
+            mcp_patch = post_json("/mcp", {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "hyperion_auto_patch",
+                    "arguments": {"code": "def div0(x):\n    return 10 // x\n", "language": "python"},
+                },
+            })
+            assert mcp_patch["result"]["isError"] is False
+            assert mcp_patch["result"]["structuredContent"]["status"] == "PATCHED_VERIFIED"
+
+            mcp_scan = post_json("/mcp", {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "hyperion_scan_sarif",
+                    "arguments": {"target_path": str(repo), "max_files": 30, "include_sarif": True},
+                },
+            })
+            assert mcp_scan["result"]["isError"] is False
+            assert mcp_scan["result"]["structuredContent"]["sarif"]["version"] == "2.1.0"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # CLI --scan-security --sarif-out
+        sarif_out = repo / "out.sarif.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "main.py"), "--scan-security", str(repo), "--sarif-out", str(sarif_out)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"CLI --scan-security failed: {proc.stderr}"
+        assert sarif_out.exists(), "Expected SARIF output file"
+        sarif_cli = json.loads(sarif_out.read_text(encoding="utf-8"))
+        assert sarif_cli["version"] == "2.1.0"
+        assert len(sarif_cli["runs"][0]["results"]) >= 1
+    print("   PASS: Taint liên hàm 3 bước, chu trình, lọc sanitizer, SARIF 2.1.0, REST, MCP 9 tools & CLI đạt chuẩn.")
 
 
 def main() -> int:
@@ -466,8 +750,10 @@ def main() -> int:
     test_corpus_and_multiprocessing_orchestrator()
     test_http_server_and_all_new_apis()
     test_mcp_stdio_and_semantic_git_diff()
+    test_cegis_verified_auto_patch()
+    test_interprocedural_security_sarif_rest_mcp()
     dt = time.perf_counter() - t0
-    print(f"\nHOÀN TẤT: TOÀN BỘ 8 BỘ KIỂM THỬ HYPERION ĐẠT CHUẨN trong {dt:.2f} giây.")
+    print(f"\nHOÀN TẤT: TOÀN BỘ 10 BỘ KIỂM THỬ HYPERION ĐẠT CHUẨN trong {dt:.2f} giây.")
     return 0
 
 

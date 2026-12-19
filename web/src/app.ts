@@ -54,6 +54,61 @@ interface JsWorkerStat {
   clausesPerSec: number;
 }
 
+interface CallGraphNodeData {
+  id: string | number;
+  name: string;
+  file: string;
+  language?: string;
+  line?: number;
+  is_source?: boolean;
+  is_sanitizer?: boolean;
+  has_sink?: boolean;
+  tainted_params?: number[];
+  tainted_return?: boolean;
+  bug_count?: number;
+}
+
+interface CallGraphEdgeData {
+  from: string | number;
+  to: string | number;
+  line?: number;
+  tainted?: boolean;
+  param_flow?: unknown;
+}
+
+interface PatchProofCertificate {
+  engine?: string;
+  target_bugs_before?: number;
+  target_bugs_after?: number;
+  safe_paths_checked?: number;
+  safe_paths_preserved?: number;
+  smt_queries?: number;
+}
+
+interface BestPatchData {
+  patch_id?: string | number;
+  strategy?: string;
+  title?: string;
+  verified?: boolean;
+  unified_diff?: string;
+  patched_code?: string;
+  proof_certificate?: PatchProofCertificate;
+}
+
+interface SecurityFindingData {
+  id?: string;
+  rule_id?: string;
+  cwe?: string;
+  kind?: string;
+  severity?: string;
+  file?: string;
+  function?: string;
+  line?: number;
+  message?: string;
+  call_chain?: string[];
+  hops?: number;
+}
+
 const SAMPLE_PY = `def audit_packet_gateway(user_input, header_len, mode):
     buf = [10, 20, 30, 40, 50, 60]
     token = read_packet(user_input)
@@ -116,6 +171,28 @@ const SAMPLE_EQUIV_NEW_PY = `def tinh_phi_moi(role, amount, coupon):
     if fee < 0:
         return 0
     return fee
+`;
+
+const SAMPLE_PATCH_PY = `def xu_ly_khung_du_lieu(idx, factor):
+    bang = [10, 20, 30, 40]
+    tong = 0
+    if idx >= 4:
+        tong = bang[idx]
+    denom = factor - 5
+    ket_qua = 100 // denom
+    return tong + ket_qua
+`;
+
+const SAMPLE_PATCH_TS = `export function xuLyKhungDuLieu(idx: number, factor: number): number {
+    let bang: number[] = [10, 20, 30, 40];
+    let tong: number = 0;
+    if (idx >= 4) {
+        tong = bang[idx];
+    }
+    let denom = factor - 5;
+    let ketQua = 100 / denom;
+    return tong + ketQua;
+}
 `;
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -521,6 +598,10 @@ class HyperionStudio {
   private sse: EventSource | null = null;
   private lastTelemetryHistory: any[] = [];
   private mcpInfo: any = null;
+  private lastPatchedCode = "";
+  private lastPatchLang = "python";
+  private selectedCgNodeId: string | null = null;
+  private lastCallGraph: { nodes: CallGraphNodeData[]; edges: CallGraphEdgeData[] } = { nodes: [], edges: [] };
 
   constructor() {
     this.cfgRenderer = new CfgRenderer($<HTMLCanvasElement>("cfgCanvas"));
@@ -529,6 +610,7 @@ class HyperionStudio {
     this.drawTelemetryChart([]);
     this.loadSampleCode();
     this.loadEquivalenceSamples();
+    this.loadPatchSample();
     this.refreshStatusOnce();
     this.refreshLeaderboard();
     this.refreshMcpInfo();
@@ -566,6 +648,14 @@ class HyperionStudio {
     }
     this.cfgRenderer.redraw();
     this.drawTelemetryChart(this.lastTelemetryHistory);
+    if (this.lastCallGraph.nodes.length > 0) {
+      const prevId = this.selectedCgNodeId;
+      this.renderCallGraphSvg(this.lastCallGraph.nodes, this.lastCallGraph.edges);
+      if (prevId) {
+        const el = document.querySelector(`#secCallGraphSvg .cg-node[data-node-id="${prevId.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`) as SVGGElement | null;
+        el?.dispatchEvent(new Event("click"));
+      }
+    }
   }
 
   private toggleTheme(): void {
@@ -664,6 +754,14 @@ class HyperionStudio {
       $("gitRangeWrap")?.classList.toggle("hidden", mode !== "range");
     });
 
+    $("btnUsePlaygroundCode")?.addEventListener("click", () => this.usePlaygroundCodeForPatch());
+    $("patchLangSelect")?.addEventListener("change", () => this.onPatchLangChange());
+    $("btnRunAutoPatch")?.addEventListener("click", () => this.runAutoPatchUI());
+    $("btnApplyPatch")?.addEventListener("click", () => this.applyPatchedCode());
+    $("btnCopyPatch")?.addEventListener("click", () => this.copyPatchedCode());
+    $("btnRunSecScan")?.addEventListener("click", () => this.runSecurityScanUI());
+    $("btnDownloadSarif")?.addEventListener("click", () => this.downloadSarifUI());
+
     $<HTMLSelectElement>("testFrameworkSelect").addEventListener("change", () => this.renderGeneratedTestsView());
     $<HTMLInputElement>("chkShowDead").addEventListener("change", (e) => {
       this.cfgRenderer.showDead = (e.target as HTMLInputElement).checked;
@@ -687,6 +785,35 @@ class HyperionStudio {
   private loadEquivalenceSamples(): void {
     $<HTMLTextAreaElement>("equivOldEditor").value = SAMPLE_EQUIV_OLD_PY;
     $<HTMLTextAreaElement>("equivNewEditor").value = SAMPLE_EQUIV_NEW_PY;
+  }
+
+  private loadPatchSample(): void {
+    const input = $<HTMLTextAreaElement>("patchSourceInput");
+    const sel = $<HTMLSelectElement>("patchLangSelect");
+    if (!input || !sel) return;
+    input.value = sel.value === "typescript" ? SAMPLE_PATCH_TS : SAMPLE_PATCH_PY;
+  }
+
+  private onPatchLangChange(): void {
+    const input = $<HTMLTextAreaElement>("patchSourceInput");
+    const sel = $<HTMLSelectElement>("patchLangSelect");
+    if (!input || !sel) return;
+    const val = input.value.trim();
+    if (!val || val === SAMPLE_PATCH_PY.trim() || val === SAMPLE_PATCH_TS.trim()) {
+      input.value = sel.value === "typescript" ? SAMPLE_PATCH_TS : SAMPLE_PATCH_PY;
+    }
+  }
+
+  private usePlaygroundCodeForPatch(): void {
+    const src = $<HTMLTextAreaElement>("srcEditor");
+    const dst = $<HTMLTextAreaElement>("patchSourceInput");
+    const pgLang = $<HTMLSelectElement>("pgLang");
+    const patchLang = $<HTMLSelectElement>("patchLangSelect");
+    if (!src || !dst) return;
+    dst.value = src.value;
+    if (pgLang && patchLang) {
+      patchLang.value = pgLang.value === "typescript" ? "typescript" : "python";
+    }
   }
 
   private connectSSE(): void {
@@ -1330,8 +1457,584 @@ class HyperionStudio {
     }
   }
 
+  private setPatchBadge(text: string, variant: "" | "status-ok" | "status-clean" | "status-fail"): void {
+    const badge = $("patchProofBadge");
+    if (!badge) return;
+    badge.textContent = text;
+    badge.className = variant ? `badge shield-badge ${variant}` : "badge shield-badge";
+  }
+
+  private renderPatchDiff(diffText: string): void {
+    const viewer = $("patchDiffViewer");
+    if (!viewer) return;
+    if (!diffText || !diffText.trim()) {
+      viewer.textContent = "// Không có khác biệt mã nguồn (bản vá trống hoặc hàm đã sạch lỗi).";
+      return;
+    }
+    const html = diffText.split("\n").map((line) => {
+      let cls = "diff-ctx";
+      if (line.startsWith("+++") || line.startsWith("---")) cls = "diff-meta";
+      else if (line.startsWith("@@")) cls = "diff-hunk";
+      else if (line.startsWith("+")) cls = "diff-add";
+      else if (line.startsWith("-")) cls = "diff-del";
+      return `<span class="diff-line ${cls}">${this.escapeHtml(line) || " "}</span>`;
+    }).join("");
+    viewer.innerHTML = html;
+  }
+
+  private async runAutoPatchUI(): Promise<void> {
+    const code = $<HTMLTextAreaElement>("patchSourceInput")?.value || "";
+    const language = $<HTMLSelectElement>("patchLangSelect")?.value || "python";
+    const summaryBox = $("patchSummaryBox");
+    const btnRun = $<HTMLButtonElement>("btnRunAutoPatch");
+    const btnApply = $<HTMLButtonElement>("btnApplyPatch");
+    const btnCopy = $<HTMLButtonElement>("btnCopyPatch");
+    if (!summaryBox) return;
+
+    this.lastPatchedCode = "";
+    this.lastPatchLang = language;
+    if (btnApply) btnApply.disabled = true;
+    if (btnCopy) btnCopy.disabled = true;
+    if (btnRun) btnRun.disabled = true;
+    this.setPatchBadge("Đang tổng hợp...", "");
+    summaryBox.textContent = "Đang chạy vòng lặp CEGIS và kiểm chứng lại bằng DPLL(T)...";
+
+    try {
+      const res = await fetch("/api/auto-patch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code, language }),
+      });
+      const data = await res.json();
+      const status = String(data.status || (res.ok ? "ERROR" : "ERROR"));
+      const origBugs = Array.isArray(data.original_bugs) ? data.original_bugs : [];
+      const best: BestPatchData | null = data.best_patch || null;
+      const cert: PatchProofCertificate = best?.proof_certificate || {};
+
+      if (!res.ok || status === "ERROR") {
+        this.setPatchBadge("ERROR", "status-fail");
+        const errMsg = data.summary || data.error || (data.parse_errors || []).join("\n") || "Không thể tổng hợp bản vá.";
+        summaryBox.textContent = `Lỗi tự vá CEGIS: ${errMsg}`;
+        this.renderPatchDiff("");
+        return;
+      }
+
+      if (status === "ALREADY_CLEAN") {
+        this.setPatchBadge("ALREADY_CLEAN", "status-clean");
+        summaryBox.textContent = [
+          `Trạng thái: ALREADY_CLEAN`,
+          `Kết luận  : ${data.summary || "Hàm không có lỗi trọng yếu cần vá."}`,
+          `Lỗi trước : 0 | Vòng CEGIS: ${data.cegis_iterations ?? 0} | Ứng viên: ${data.candidates_tested ?? 0}`,
+        ].join("\n");
+        this.renderPatchDiff("");
+        return;
+      }
+
+      if (status === "PATCHED_VERIFIED" && best) {
+        this.setPatchBadge("PATCHED_VERIFIED", "status-ok");
+        const before = cert.target_bugs_before ?? origBugs.length;
+        const after = cert.target_bugs_after ?? 0;
+        const preserved = cert.safe_paths_preserved ?? 0;
+        const checked = cert.safe_paths_checked ?? 0;
+        const smt = cert.smt_queries ?? 0;
+        const lines = [
+          `Trạng thái : PATCHED_VERIFIED (${best.strategy || "guard_fix"})`,
+          `Kết luận   : ${data.summary || best.title || "Đã kiểm chứng bản vá loại bỏ lỗi."}`,
+          `Lỗi        : ${before} → ${after} | Bảo toàn ca an toàn: ${preserved}/${checked}`,
+          `Vòng CEGIS : ${data.cegis_iterations ?? 0} | Ứng viên thử: ${data.candidates_tested ?? 0} | Truy vấn SMT: ${smt}`,
+        ];
+        if (origBugs.length > 0) {
+          lines.push("Lỗi ban đầu: " + origBugs.map((b: any) => `${b.kind}@D${b.line}`).join(", "));
+        }
+        summaryBox.textContent = lines.join("\n");
+        this.renderPatchDiff(best.unified_diff || "");
+        if (best.patched_code) {
+          this.lastPatchedCode = String(best.patched_code);
+          if (btnApply) btnApply.disabled = false;
+          if (btnCopy) btnCopy.disabled = false;
+        }
+        return;
+      }
+
+      this.setPatchBadge(status, "status-fail");
+      summaryBox.textContent = [
+        `Trạng thái : ${status}`,
+        `Kết luận   : ${data.summary || "Chưa tìm được bản vá được kiểm chứng."}`,
+        `Lỗi trước  : ${origBugs.length} | Vòng CEGIS: ${data.cegis_iterations ?? 0} | Ứng viên: ${data.candidates_tested ?? 0}`,
+      ].join("\n");
+      this.renderPatchDiff(best?.unified_diff || "");
+    } catch (err) {
+      this.setPatchBadge("ERROR", "status-fail");
+      summaryBox.textContent = `Lỗi kết nối khi gọi /api/auto-patch: ${String(err)}`;
+      this.renderPatchDiff("");
+    } finally {
+      if (btnRun) btnRun.disabled = false;
+    }
+  }
+
+  private applyPatchedCode(): void {
+    if (!this.lastPatchedCode) return;
+    const editor = $<HTMLTextAreaElement>("srcEditor");
+    const pgLang = $<HTMLSelectElement>("pgLang");
+    const btn = $("btnApplyPatch");
+    if (editor) editor.value = this.lastPatchedCode;
+    if (pgLang) pgLang.value = this.lastPatchLang === "typescript" ? "typescript" : "python";
+    if (btn) {
+      const oldTxt = btn.textContent || "Áp dụng vào trình soạn thảo";
+      btn.textContent = "Đã áp dụng";
+      setTimeout(() => { btn.textContent = oldTxt; }, 1400);
+    }
+  }
+
+  private async copyPatchedCode(): Promise<void> {
+    if (!this.lastPatchedCode) return;
+    const btn = $("btnCopyPatch");
+    try {
+      await navigator.clipboard.writeText(this.lastPatchedCode);
+      if (btn) {
+        const oldTxt = btn.textContent || "Sao chép mã đã vá";
+        btn.textContent = "Đã sao chép";
+        setTimeout(() => { btn.textContent = oldTxt; }, 1400);
+      }
+    } catch {
+      if (btn) btn.textContent = "Không sao chép được";
+    }
+  }
+
+  private async runSecurityScanUI(): Promise<void> {
+    const target_path = ($<HTMLInputElement>("secTargetInput")?.value || ".").trim() || ".";
+    const rawMax = Number($<HTMLInputElement>("secMaxFiles")?.value || 60);
+    const max_files = Math.max(10, Math.min(200, Number.isFinite(rawMax) ? Math.round(rawMax) : 60));
+    const include_tests = Boolean($<HTMLInputElement>("chkSecIncludeTests")?.checked);
+    const statusBadge = $("secScanStatusBadge");
+    const nodeDetail = $("secNodeDetail");
+    const btn = $<HTMLButtonElement>("btnRunSecScan");
+
+    if (btn) btn.disabled = true;
+    if (statusBadge) statusBadge.textContent = "Đang quét...";
+    if (nodeDetail) nodeDetail.textContent = `Đang quét chuỗi Taint liên hàm tại "${target_path}"...`;
+
+    try {
+      const res = await fetch("/api/security-scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_path, max_files, include_tests }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.ok === false) {
+        if (statusBadge) statusBadge.textContent = "Lỗi quét";
+        if (nodeDetail) nodeDetail.textContent = `Lỗi quét bảo mật: ${data.error || data.summary || "Không thể đọc mục tiêu."}`;
+        return;
+      }
+
+      const st = data.stats || {};
+      const elNodes = $("secStatNodes");
+      const elEdges = $("secStatEdges");
+      const elMulti = $("secStatMultiHop");
+      const elCrit = $("secStatCritical");
+      if (elNodes) elNodes.textContent = String(st.nodes ?? 0);
+      if (elEdges) elEdges.textContent = String(st.edges ?? 0);
+      if (elMulti) {
+        const mv = Number(st.multi_hop_flows ?? 0);
+        elMulti.textContent = String(mv);
+        elMulti.className = mv > 0 ? "kpi-val kpi-blue" : "kpi-val";
+      }
+      if (elCrit) {
+        const cv = Number(st.critical_findings ?? 0);
+        elCrit.textContent = String(cv);
+        elCrit.className = cv > 0 ? "kpi-val kpi-accent" : "kpi-val";
+      }
+
+      if (statusBadge) {
+        statusBadge.textContent = `${data.files_scanned ?? 0} tệp | ${st.total_findings ?? (data.findings || []).length} cảnh báo`;
+      }
+
+      const cg = data.call_graph || { nodes: [], edges: [] };
+      this.selectedCgNodeId = null;
+      this.lastCallGraph = {
+        nodes: Array.isArray(cg.nodes) ? cg.nodes : [],
+        edges: Array.isArray(cg.edges) ? cg.edges : [],
+      };
+      this.renderCallGraphSvg(this.lastCallGraph.nodes, this.lastCallGraph.edges);
+      this.renderSecFindingsTable(Array.isArray(data.findings) ? data.findings : []);
+
+      if (nodeDetail) {
+        nodeDetail.textContent = data.summary || "Hoàn tất quét. Nhấp vào một nút hàm trên đồ thị để xem chi tiết.";
+      }
+    } catch (err) {
+      if (statusBadge) statusBadge.textContent = "Lỗi kết nối";
+      if (nodeDetail) nodeDetail.textContent = `Lỗi kết nối khi gọi /api/security-scan: ${String(err)}`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  private async downloadSarifUI(): Promise<void> {
+    const target_path = ($<HTMLInputElement>("secTargetInput")?.value || ".").trim() || ".";
+    const rawMax = Number($<HTMLInputElement>("secMaxFiles")?.value || 60);
+    const max_files = Math.max(10, Math.min(200, Number.isFinite(rawMax) ? Math.round(rawMax) : 60));
+    const include_tests = Boolean($<HTMLInputElement>("chkSecIncludeTests")?.checked);
+    const statusBadge = $("secScanStatusBadge");
+    const nodeDetail = $("secNodeDetail");
+    const btn = $<HTMLButtonElement>("btnDownloadSarif");
+
+    if (btn) btn.disabled = true;
+    try {
+      const res = await fetch("/api/security-scan/sarif", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_path, max_files, include_tests }),
+      });
+      if (!res.ok) {
+        const msg = await res.text();
+        if (nodeDetail) nodeDetail.textContent = `Không thể xuất SARIF 2.1.0 (${res.status}): ${msg.slice(0, 200)}`;
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "hyperion-report.sarif.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      if (statusBadge) statusBadge.textContent = "Đã tải SARIF 2.1.0";
+    } catch (err) {
+      if (nodeDetail) nodeDetail.textContent = `Lỗi kết nối khi tải SARIF 2.1.0: ${String(err)}`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  private renderCallGraphSvg(nodes: CallGraphNodeData[], edges: CallGraphEdgeData[]): void {
+    const svg = document.getElementById("secCallGraphSvg") as SVGSVGElement | null;
+    if (!svg) return;
+    const ns = "http://www.w3.org/2000/svg";
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+    if (!nodes.length) {
+      svg.setAttribute("viewBox", "0 0 820 220");
+      svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+      svg.style.width = "100%";
+      svg.style.height = "auto";
+      const t = document.createElementNS(ns, "text");
+      t.setAttribute("x", "410");
+      t.setAttribute("y", "110");
+      t.setAttribute("text-anchor", "middle");
+      t.setAttribute("dominant-baseline", "middle");
+      t.setAttribute("class", "cg-empty-text");
+      t.textContent = "Không có nút hàm nào trong đồ thị kết quả.";
+      svg.appendChild(t);
+      return;
+    }
+
+    // Giới hạn số nút hiển thị để SVG luôn phản hồi mượt (ưu tiên nút nguồn, đích và nút có lỗi)
+    const maxRender = 42;
+    const sorted = [...nodes].sort((a, b) => {
+      const score = (n: CallGraphNodeData) =>
+        (n.has_sink ? 4 : 0) + (n.is_source ? 3 : 0) + ((n.bug_count || 0) > 0 ? 3 : 0) +
+        (n.is_sanitizer ? 2 : 0) + ((n.tainted_params || []).length > 0 ? 2 : 0) + (n.tainted_return ? 1 : 0);
+      return score(b) - score(a);
+    });
+    const visibleNodes = sorted.slice(0, maxRender);
+    const idSet = new Set(visibleNodes.map((n) => String(n.id)));
+    const visibleEdges = edges.filter((e) => idSet.has(String(e.from)) && idSet.has(String(e.to)));
+
+    // Phân tầng 3 cột: Nguồn (0) -> Trung gian / Khử bẩn (1) -> Đích / Sink (2)
+    const cols: CallGraphNodeData[][] = [[], [], []];
+    for (const n of visibleNodes) {
+      if (n.has_sink && !n.is_source) {
+        cols[2].push(n);
+      } else if (n.is_source) {
+        cols[0].push(n);
+      } else if (n.is_sanitizer) {
+        cols[1].push(n);
+      } else if ((n.bug_count || 0) > 0 && !visibleEdges.some((e) => String(e.from) === String(n.id))) {
+        cols[2].push(n);
+      } else {
+        cols[1].push(n);
+      }
+    }
+
+    // Nếu thiếu cột 0 hoặc 2, giữ khoảng cách đều dựa trên các cột có phần tử và căn giữa
+    const activeColIndices = [0, 1, 2].filter((idx) => cols[idx].length > 0);
+    const colTitles = ["Nguồn", "Trung gian / Khử bẩn", "Đích / Sink"];
+    const nodeW = 184;
+    const nodeH = 48;
+    const colGap = 96;
+    const rowGap = 14;
+    const padX = 48;
+    const padTop = 38;
+    const padBot = 24;
+
+    const maxRows = Math.max(1, ...cols.map((c) => c.length));
+    const contentW = activeColIndices.length * nodeW + Math.max(0, activeColIndices.length - 1) * colGap;
+    const width = Math.max(820, padX * 2 + contentW);
+    const startX = (width - contentW) / 2;
+    const height = Math.max(220, padTop + padBot + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap);
+
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
+    svg.style.width = "100%";
+    svg.style.height = "auto";
+    svg.style.minWidth = "100%";
+
+    const defs = document.createElementNS(ns, "defs");
+    const makeMarker = (id: string, color: string) => {
+      const m = document.createElementNS(ns, "marker");
+      m.setAttribute("id", id);
+      m.setAttribute("viewBox", "0 0 10 10");
+      m.setAttribute("refX", "9");
+      m.setAttribute("refY", "5");
+      m.setAttribute("markerWidth", "6");
+      m.setAttribute("markerHeight", "6");
+      m.setAttribute("orient", "auto-start-reverse");
+      const p = document.createElementNS(ns, "path");
+      p.setAttribute("d", "M 0 1 L 10 5 L 0 9 z");
+      p.setAttribute("fill", color);
+      m.appendChild(p);
+      return m;
+    };
+    const isLight = document.documentElement.dataset.theme === "light";
+    defs.appendChild(makeMarker("cgArrowNormal", isLight ? "#4e7ca8" : "#6a9bcc"));
+    defs.appendChild(makeMarker("cgArrowTaint", isLight ? "#c96442" : "#d97757"));
+    svg.appendChild(defs);
+
+    const pos = new Map<string, { x: number; y: number; col: number }>();
+    activeColIndices.forEach((colIdx, visualIdx) => {
+      const group = cols[colIdx];
+      const cx = startX + visualIdx * (nodeW + colGap);
+      const lbl = document.createElementNS(ns, "text");
+      lbl.setAttribute("x", String(cx + nodeW / 2));
+      lbl.setAttribute("y", "20");
+      lbl.setAttribute("text-anchor", "middle");
+      lbl.setAttribute("class", "cg-layer-label");
+      lbl.textContent = colTitles[colIdx];
+      svg.appendChild(lbl);
+
+      const groupH = group.length * nodeH + Math.max(0, group.length - 1) * rowGap;
+      const startY = padTop + Math.max(0, (height - padTop - padBot - groupH) / 2);
+      group.forEach((n, rowIdx) => {
+        pos.set(String(n.id), { x: cx, y: startY + rowIdx * (nodeH + rowGap), col: visualIdx });
+      });
+    });
+
+    const edgeEls: { el: SVGPathElement; from: string; to: string }[] = [];
+    const edgeLayer = document.createElementNS(ns, "g");
+    for (const e of visibleEdges) {
+      const fid = String(e.from);
+      const tid = String(e.to);
+      const s = pos.get(fid);
+      const t = pos.get(tid);
+      if (!s || !t) continue;
+      const path = document.createElementNS(ns, "path");
+      let d = "";
+      if (fid === tid) {
+        const sx = s.x + nodeW * 0.72;
+        const sy = s.y;
+        d = `M ${sx} ${sy} C ${sx + 26} ${sy - 26}, ${sx - 26} ${sy - 26}, ${sx - 18} ${sy}`;
+      } else if (t.col > s.col) {
+        const x1 = s.x + nodeW;
+        const y1 = s.y + nodeH / 2;
+        const x2 = t.x;
+        const y2 = t.y + nodeH / 2;
+        const mx = (x1 + x2) / 2;
+        d = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+      } else if (t.col < s.col) {
+        const x1 = s.x;
+        const y1 = s.y + nodeH / 2;
+        const x2 = t.x + nodeW;
+        const y2 = t.y + nodeH / 2;
+        const mx = (x1 + x2) / 2;
+        d = `M ${x1} ${y1} C ${mx} ${y1 - 24}, ${mx} ${y2 - 24}, ${x2} ${y2}`;
+      } else {
+        const side = s.col === activeColIndices.length - 1 ? 1 : -1;
+        const x1 = side > 0 ? s.x + nodeW : s.x;
+        const y1 = s.y + nodeH / 2;
+        const x2 = side > 0 ? t.x + nodeW : t.x;
+        const y2 = t.y + nodeH / 2;
+        const bow = x1 + side * 24;
+        d = `M ${x1} ${y1} C ${bow} ${y1}, ${bow} ${y2}, ${x2} ${y2}`;
+      }
+      path.setAttribute("d", d);
+      path.setAttribute("class", e.tainted ? "cg-edge cg-edge-tainted" : "cg-edge");
+      path.setAttribute("marker-end", e.tainted ? "url(#cgArrowTaint)" : "url(#cgArrowNormal)");
+      edgeLayer.appendChild(path);
+      edgeEls.push({ el: path, from: fid, to: tid });
+    }
+    svg.appendChild(edgeLayer);
+
+    const nodeEls = new Map<string, SVGGElement>();
+    const nodeLayer = document.createElementNS(ns, "g");
+    const selectNode = (node: CallGraphNodeData) => {
+      const nid = String(node.id);
+      this.selectedCgNodeId = nid;
+      nodeEls.forEach((el, k) => el.classList.toggle("cg-selected", k === nid));
+      for (const ee of edgeEls) {
+        const hit = ee.from === nid || ee.to === nid;
+        ee.el.classList.toggle("cg-edge-focus", hit);
+        ee.el.classList.toggle("cg-edge-dim", !hit);
+      }
+      this.renderSelectedCallGraphNode(node, visibleEdges);
+    };
+
+    for (const n of visibleNodes) {
+      const nid = String(n.id);
+      const p = pos.get(nid);
+      if (!p) continue;
+      const g = document.createElementNS(ns, "g");
+      const roleClasses = ["cg-node"];
+      if (n.has_sink) roleClasses.push("cg-is-sink");
+      else if (n.is_sanitizer) roleClasses.push("cg-is-sanitizer");
+      else if (n.is_source) roleClasses.push("cg-is-source");
+      g.setAttribute("class", roleClasses.join(" "));
+      g.setAttribute("tabindex", "0");
+      g.setAttribute("role", "button");
+      g.setAttribute("data-node-id", nid);
+
+      const rect = document.createElementNS(ns, "rect");
+      rect.setAttribute("x", String(p.x));
+      rect.setAttribute("y", String(p.y));
+      rect.setAttribute("width", String(nodeW));
+      rect.setAttribute("height", String(nodeH));
+      rect.setAttribute("rx", "6");
+      rect.setAttribute("class", "cg-box");
+      g.appendChild(rect);
+
+      const titleText = document.createElementNS(ns, "text");
+      titleText.setAttribute("x", String(p.x + 10));
+      titleText.setAttribute("y", String(p.y + 19));
+      titleText.setAttribute("class", "cg-node-title");
+      const shortName = String(n.name || "?").length > 22 ? String(n.name).slice(0, 21) + "…" : String(n.name || "?");
+      titleText.textContent = shortName;
+      g.appendChild(titleText);
+
+      const subText = document.createElementNS(ns, "text");
+      subText.setAttribute("x", String(p.x + 10));
+      subText.setAttribute("y", String(p.y + 36));
+      subText.setAttribute("class", "cg-node-sub");
+      const fileBase = String(n.file || "").split(/[\\/]/).pop() || "";
+      const subLabel = `${fileBase}${n.line ? ":" + n.line : ""}`;
+      subText.textContent = subLabel.length > 26 ? subLabel.slice(0, 25) + "…" : subLabel;
+      g.appendChild(subText);
+
+      const bugCount = Number(n.bug_count || 0);
+      if (bugCount > 0) {
+        const pill = document.createElementNS(ns, "rect");
+        pill.setAttribute("x", String(p.x + nodeW - 22));
+        pill.setAttribute("y", String(p.y + 6));
+        pill.setAttribute("width", "16");
+        pill.setAttribute("height", "14");
+        pill.setAttribute("rx", "7");
+        pill.setAttribute("class", "cg-bug-pill");
+        g.appendChild(pill);
+
+        const pt = document.createElementNS(ns, "text");
+        pt.setAttribute("x", String(p.x + nodeW - 14));
+        pt.setAttribute("y", String(p.y + 16));
+        pt.setAttribute("text-anchor", "middle");
+        pt.setAttribute("class", "cg-bug-pill-text");
+        pt.textContent = bugCount > 9 ? "9+" : String(bugCount);
+        g.appendChild(pt);
+      }
+
+      const tip = document.createElementNS(ns, "title");
+      tip.textContent = `${n.file || ""}:${n.line || 0} — ${n.name}`;
+      g.appendChild(tip);
+
+      g.addEventListener("click", () => selectNode(n));
+      g.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          selectNode(n);
+        }
+      });
+
+      nodeLayer.appendChild(g);
+      nodeEls.set(nid, g);
+    }
+    svg.appendChild(nodeLayer);
+
+    if (nodes.length > maxRender) {
+      const note = document.createElementNS(ns, "text");
+      note.setAttribute("x", String(padX));
+      note.setAttribute("y", String(height - 5));
+      note.setAttribute("class", "cg-node-sub");
+      note.textContent = `Hiển thị ${maxRender}/${nodes.length} nút ưu tiên (ưu tiên nguồn, đích và hàm có cảnh báo).`;
+      svg.appendChild(note);
+    }
+  }
+
+  private renderSelectedCallGraphNode(node: CallGraphNodeData, edges: CallGraphEdgeData[]): void {
+    const box = $("secNodeDetail");
+    if (!box) return;
+    const nid = String(node.id);
+    const roles: string[] = [];
+    if (node.is_source) roles.push("Nguồn taint");
+    if (node.is_sanitizer) roles.push("Khử bẩn");
+    if (node.has_sink) roles.push("Đích Sink");
+    if (!roles.length) roles.push("Trung gian");
+    const inCount = edges.filter((e) => String(e.to) === nid).length;
+    const outCount = edges.filter((e) => String(e.from) === nid).length;
+    const taintedParams = Array.isArray(node.tainted_params) && node.tainted_params.length
+      ? node.tainted_params.join(", ")
+      : "không có";
+    box.textContent = [
+      `Hàm: ${node.name} (${node.language || "?"}) | Vai trò: ${roles.join(", ")}`,
+      `Vị trí: ${node.file}:${node.line || 0} | Gọi vào: ${inCount} | Gọi ra: ${outCount} | Lỗi: ${node.bug_count || 0}`,
+      `Tham số nhiễm bẩn: ${taintedParams} | Trả về nhiễm bẩn: ${node.tainted_return ? "có" : "không"}`,
+    ].join("\n");
+  }
+
+  private renderSecFindingsTable(findings: SecurityFindingData[]): void {
+    const table = document.getElementById("secFindingsTable") as HTMLTableElement | null;
+    if (!table) return;
+    const tbody = table.querySelector("tbody");
+    if (!tbody) return;
+    tbody.innerHTML = "";
+
+    if (!findings.length) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = '<td colspan="4" class="empty-msg">Không phát hiện cảnh báo bảo mật nào.</td>';
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const f of findings.slice(0, 80)) {
+      const tr = document.createElement("tr");
+      const sev = String(f.severity || "LOW").toUpperCase();
+      const sevClass = sev === "HIGH" || sev === "MEDIUM" || sev === "LOW" ? sev : "LOW";
+      const chain = Array.isArray(f.call_chain) ? f.call_chain : [];
+      const chainHtml = chain.length
+        ? `<div class="chain-wrap">${chain.map((hop, idx) =>
+            `${idx > 0 ? '<span class="chain-arrow">→</span>' : ""}<span class="chain-pill">${this.escapeHtml(String(hop))}</span>`
+          ).join("")}</div>`
+        : "";
+      const loc = `${f.file || "?"}:${f.line ?? 0}`;
+      tr.innerHTML = `
+        <td>
+          <span class="rule-badge">${this.escapeHtml(String(f.rule_id || f.kind || "HYP"))}</span><br/>
+          <span class="cwe-badge">${this.escapeHtml(String(f.cwe || "CWE"))}</span>
+        </td>
+        <td><span class="sev-pill sev-${sevClass}">${this.escapeHtml(sev)}</span></td>
+        <td><code>${this.escapeHtml(loc)}</code></td>
+        <td>
+          <div>${this.escapeHtml(String(f.message || ""))}</div>
+          ${chainHtml}
+        </td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
   private escapeHtml(s: string): string {
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 }
 

@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 import webbrowser
 
 from hyperion.analysis.abstract_interp import run_abstract_interpretation
+from hyperion.autofix import synthesize_verified_patch
 from hyperion.config import RunConfig, SafetyConfig
 from hyperion.equivalence.prover import prove_equivalence
 from hyperion.frontends.python_lifter import lift_python_source
@@ -22,6 +23,7 @@ from hyperion.ir.ssa import IRModule
 from hyperion.mcp.server import generate_mcp_config, run_stdio_server
 from hyperion.mutation.engine import IRInterpreter, kill_surviving_mutants
 from hyperion.orchestrator.coordinator import HyperionOrchestrator
+from hyperion.security import build_sarif_report, scan_project_security
 from hyperion.server.app import _append_killer_witness_tests, create_server
 from hyperion.symbolic.engine import replay_function_trace, run_symbolic_execution
 from hyperion.testgen.generator import generate_all_frameworks
@@ -289,6 +291,105 @@ def run_print_mcp_config_cli(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_auto_patch_cli(args: argparse.Namespace) -> int:
+    path, code = _read_source_or_exit(args.auto_patch)
+    lang = _detect_lang(path, args.lang)
+    res = synthesize_verified_patch(
+        code,
+        language=lang,
+        fn_name=args.fn or None,
+    )
+    if args.json_out:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    print("=== KẾT QUẢ TỰ VÁ LỖI ĐÃ KIỂM CHỨNG CEGIS (HYPERION) ===")
+    print(f"Tệp / Hàm         : {path.name} :: {res.get('function') or '<none>'}")
+    print(f"Ngôn ngữ          : {res.get('language', lang)}")
+    print(f"Trạng thái        : {res.get('status')}")
+    print(f"Tóm tắt           : {res.get('summary', '')}")
+    print(
+        f"Lỗi ban đầu       : {len(res.get('original_bugs', []))} | "
+        f"Vòng CEGIS: {res.get('cegis_iterations', 0)} | "
+        f"Ứng viên đã thử: {res.get('candidates_tested', 0)}"
+    )
+    best = res.get("best_patch")
+    if isinstance(best, dict):
+        cert = best.get("proof_certificate", {})
+        print(f"\n--- Chứng chỉ kiểm chứng ({best.get('patch_id')}: {best.get('title')}) ---")
+        print(
+            f"Chiến lược        : {best.get('strategy')} | "
+            f"Đã xác minh: {'CÓ' if best.get('verified') else 'KHÔNG'}"
+        )
+        print(
+            f"Lỗi trước -> sau  : {cert.get('target_bugs_before', len(res.get('original_bugs', [])))} -> "
+            f"{cert.get('target_bugs_after', len(best.get('remaining_bugs', [])))} | "
+            f"Lỗi mới: {best.get('new_bugs_introduced', 0)}"
+        )
+        print(
+            f"Bảo toàn ca sạch  : {best.get('preserved_safe_cases', 0)}/{best.get('checked_safe_cases', 0)} | "
+            f"Truy vấn SMT: {cert.get('smt_queries', 0)}"
+        )
+        if best.get("unified_diff"):
+            print("\n--- Diff hợp nhất ---")
+            print(best["unified_diff"])
+        if best.get("patched_code"):
+            print("\n--- Mã nguồn đã vá ---")
+            print(best["patched_code"])
+    return 0 if res.get("ok") else 1
+
+
+def run_scan_security_cli(args: argparse.Namespace) -> int:
+    max_files = max(1, min(int(args.max_files), 500))
+    res = scan_project_security(
+        target_path=args.scan_security,
+        max_files=max_files,
+        include_tests=bool(args.include_tests),
+    )
+    if args.sarif_out:
+        sarif_doc = build_sarif_report(res)
+        out_path = Path(args.sarif_out)
+        try:
+            if out_path.parent and str(out_path.parent) not in ("", "."):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(sarif_doc, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:
+            print(f"[HYPERION LỖI] Không thể ghi tệp SARIF '{args.sarif_out}': {exc}", file=sys.stderr)
+            return 1
+
+    if args.json_out:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    stats = res.get("stats", {})
+    print("=== KẾT QUẢ QUÉT BẢO MẬT & CHUỖI TAINT LIÊN HÀM (HYPERION) ===")
+    print(f"Mục tiêu quét     : {res.get('target_path', args.scan_security)}")
+    print(f"Tệp / Hàm         : {res.get('files_scanned', 0)} tệp | {res.get('functions_indexed', 0)} hàm")
+    print(f"Kết luận          : {res.get('summary', '')}")
+    print(
+        f"Đồ thị gọi        : {stats.get('nodes', 0)} nút | {stats.get('edges', 0)} cạnh | "
+        f"{stats.get('tainted_edges', 0)} cạnh taint | {stats.get('multi_hop_flows', 0)} luồng nhiều bước"
+    )
+    print(
+        f"Cảnh báo          : {stats.get('critical_findings', 0)} nghiêm trọng | "
+        f"{stats.get('warning_findings', 0)} cảnh báo | tổng {stats.get('total_findings', 0)}"
+    )
+    if args.sarif_out:
+        print(f"Báo cáo SARIF     : đã ghi tại '{args.sarif_out}'")
+    findings = res.get("findings", [])
+    for item in findings[:15]:
+        chain = " -> ".join(item.get("call_chain", []))
+        print(
+            f"  - [{item.get('severity', '?')}] {item.get('rule_id', '')} ({item.get('cwe', '')}) "
+            f"{item.get('file', '')}:{item.get('line', 0)} — {item.get('message', '')}"
+        )
+        if chain:
+            print(f"      Chuỗi gọi: {chain}")
+    if len(findings) > 15:
+        print(f"  ... còn {len(findings) - 15} phát hiện khác (dùng --json hoặc --sarif-out để xem đầy đủ).")
+    return 0 if res.get("ok") else 1
+
+
 def run_cli_mode(args: argparse.Namespace) -> int:
     safety = SafetyConfig(
         max_workers=args.workers,
@@ -372,7 +473,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ram-arena-mb", type=int, default=0, help="Dung lượng vùng nhớ RAM giữ lại để ép tải (MB)")
     p.add_argument("--min-free-ram-pct", type=float, default=SafetyConfig().min_free_system_ram_pct, help="Ngưỡng RAM trống hệ thống tối thiểu (%%)")
     p.add_argument("--timeout", type=int, default=120, help="Thời gian chạy tối đa mỗi phiên (giây)")
-    p.add_argument("--json-out", action="store_true", help="Xuất kết quả dạng JSON chuẩn trên CLI")
+    p.add_argument("--json-out", "--json", dest="json_out", action="store_true", help="Xuất kết quả dạng JSON chuẩn trên CLI")
 
     # Nhóm lệnh phân tích & kiểm chứng thực chiến
     p.add_argument("--gen-tests", default="", metavar="FILE", help="Sinh bộ unit test pytest/vitest/jest cho tệp mã nguồn")
@@ -383,6 +484,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--trace-replay", default="", metavar="FILE", help="Tua từng bước đường chạy thực thi trên SSA IR")
     p.add_argument("--inputs", default="{}", help="Chuỗi JSON tham số đầu vào cho --trace-replay")
     p.add_argument("--lang", default="", choices=["", "python", "typescript"], help="Ngôn ngữ mã nguồn (tự nhận diện nếu bỏ trống)")
+    p.add_argument("--fn", default="", help="Tên hàm mục tiêu (tùy chọn, dùng cho --auto-patch)")
+    p.add_argument("--auto-patch", default="", metavar="FILE", help="Tự động sinh bản vá lỗi đã kiểm chứng bằng CEGIS cho tệp mã nguồn")
+    p.add_argument("--scan-security", default="", metavar="PATH", help="Quét chuỗi Taint liên hàm và phân tích bảo mật cho tệp hoặc thư mục")
+    p.add_argument("--max-files", type=int, default=60, help="Số tệp tối đa khi quét --scan-security (mặc định: 60)")
+    p.add_argument("--include-tests", action="store_true", help="Bao gồm cả tệp kiểm thử khi quét --scan-security")
+    p.add_argument("--sarif-out", default="", metavar="FILE", help="Xuất báo cáo SARIF 2.1.0 JSON ra tệp chỉ định từ --scan-security")
 
     # Nhóm lệnh MCP Server & Semantic Git Diff Guardrail
     p.add_argument("--mcp", action="store_true", help="Chạy máy chủ MCP chuẩn JSON-RPC 2.0 qua stdio (cho Antigravity, Claude Code, Codex, Cursor)")
@@ -425,6 +532,10 @@ if __name__ == "__main__":
         raise SystemExit(run_kill_mutants_cli(parsed_args))
     if parsed_args.dead_branches:
         raise SystemExit(run_dead_branches_cli(parsed_args))
+    if parsed_args.auto_patch:
+        raise SystemExit(run_auto_patch_cli(parsed_args))
+    if parsed_args.scan_security:
+        raise SystemExit(run_scan_security_cli(parsed_args))
     if parsed_args.trace_replay:
         raise SystemExit(run_trace_replay_cli(parsed_args))
     if parsed_args.benchmark_cli or parsed_args.stress_cli:

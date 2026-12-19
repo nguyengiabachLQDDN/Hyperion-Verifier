@@ -15,6 +15,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from hyperion import __version__
 from hyperion.analysis.abstract_interp import run_abstract_interpretation
+from hyperion.autofix import synthesize_verified_patch
 from hyperion.config import ROOT_DIR
 from hyperion.equivalence.prover import prove_equivalence
 from hyperion.frontends.python_lifter import lift_python_source
@@ -24,6 +25,7 @@ from hyperion.ir.cfg import compute_cfg_analysis
 from hyperion.ir.optimizer import optimize_function_ssa
 from hyperion.ir.ssa import IRFunction, IRModule
 from hyperion.mutation.engine import IRInterpreter, kill_surviving_mutants
+from hyperion.security import build_sarif_report, scan_project_security
 from hyperion.symbolic.engine import replay_function_trace, run_symbolic_execution
 from hyperion.testgen.generator import generate_all_frameworks
 
@@ -195,6 +197,70 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
         },
         "annotations": READ_ONLY_ANNOTATIONS,
     },
+    {
+        "name": "hyperion_auto_patch",
+        "description": (
+            "Tự động tổng hợp và kiểm chứng toán học bản vá lỗi (DIV_BY_ZERO, BUFFER_OOB, TAINT_REACHABLE, "
+            "ASSERTION_VIOLATION) bằng vòng lặp CEGIS kèm diff hợp nhất và chứng chỉ bảo toàn đường chạy an toàn."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string", "description": "Đoạn mã nguồn cần tự vá (hoặc truyền file_path)."},
+                "file_path": {"type": "string", "description": "Đường dẫn tệp mã nguồn cục bộ (thay cho code)."},
+                "language": {
+                    "type": "string",
+                    "enum": ["python", "typescript"],
+                    "default": "python",
+                    "description": "Ngôn ngữ nguồn: python hoặc typescript.",
+                },
+                "fn_name": {"type": "string", "description": "Tên hàm mục tiêu muốn vá (tùy chọn)."},
+                "max_iterations": {
+                    "type": "integer",
+                    "default": 8,
+                    "minimum": 1,
+                    "maximum": 32,
+                    "description": "Số vòng lặp CEGIS tối đa khi sửa nhiều lỗi nối tiếp.",
+                },
+            },
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "hyperion_scan_sarif",
+        "description": (
+            "Quét đồ thị lời gọi liên hàm để phát hiện chuỗi luồng Taint nhiều bước và lỗi bảo mật "
+            "trên tệp hoặc toàn dự án Python/TypeScript, tùy chọn xuất kèm báo cáo chuẩn SARIF 2.1.0."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_path": {
+                    "type": "string",
+                    "default": ".",
+                    "description": "Đường dẫn thư mục hoặc tệp mã nguồn cần quét.",
+                },
+                "max_files": {
+                    "type": "integer",
+                    "default": 60,
+                    "minimum": 1,
+                    "maximum": 500,
+                    "description": "Số lượng tệp tối đa được quét.",
+                },
+                "include_tests": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Có quét cả các tệp kiểm thử hay không.",
+                },
+                "include_sarif": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "True để đính kèm báo cáo chuẩn SARIF 2.1.0 ở trường 'sarif'.",
+                },
+            },
+        },
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
 ]
 
 PROMPT_DEFINITIONS: List[Dict[str, Any]] = [
@@ -212,6 +278,13 @@ PROMPT_DEFINITIONS: List[Dict[str, Any]] = [
             {"name": "repo_path", "description": "Đường dẫn kho Git cần kiểm tra", "required": False},
         ],
     },
+    {
+        "name": "auto_fix_verified",
+        "description": "Quy trình tìm lỗi, tự sinh bản vá CEGIS và xác minh tương đương hành vi bằng HYPERION.",
+        "arguments": [
+            {"name": "language", "description": "python hoặc typescript", "required": False},
+        ],
+    },
 ]
 
 RESOURCE_DEFINITIONS: List[Dict[str, Any]] = [
@@ -224,7 +297,7 @@ RESOURCE_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "uri": "hyperion://tools",
         "name": "Danh mục công cụ HYPERION MCP",
-        "description": "Danh sách đầy đủ 7 công cụ kiểm chứng toán học kèm JSON Schema.",
+        "description": f"Danh sách đầy đủ {len(TOOL_DEFINITIONS)} công cụ kiểm chứng toán học kèm JSON Schema.",
         "mimeType": "application/json",
     },
 ]
@@ -310,6 +383,7 @@ class HyperionMCPCore:
             "http_endpoint": f"http://127.0.0.1:{port}/mcp",
             "stdio_command": f'python "{(ROOT_DIR / "main.py").resolve()}" --mcp',
             "total_calls": total,
+            "tool_count": len(TOOL_DEFINITIONS),
             "recent_calls": recent,
             "tools": [
                 {"name": t["name"], "description": t["description"]}
@@ -546,6 +620,46 @@ class HyperionMCPCore:
                 )
                 return res, False
 
+            if name == "hyperion_auto_patch":
+                code, lang, _src_file, err = _resolve_code_and_lang(args)
+                if err or code is None:
+                    raise ValueError(err or "Thiếu mã nguồn.")
+                max_iterations = max(1, min(int(args.get("max_iterations", 8)), 32))
+                res = synthesize_verified_patch(
+                    code,
+                    language=lang,
+                    fn_name=str(args["fn_name"]) if args.get("fn_name") else None,
+                    max_iterations=max_iterations,
+                )
+                ok = bool(res.get("ok", False))
+                self._record_call(
+                    transport,
+                    name,
+                    (time.perf_counter() - t0) * 1000,
+                    ok,
+                    str(res.get("summary") or res.get("status") or ""),
+                )
+                return res, not ok
+
+            if name == "hyperion_scan_sarif":
+                max_files = max(1, min(int(args.get("max_files", 60)), 500))
+                res = scan_project_security(
+                    target_path=str(args.get("target_path") or "."),
+                    max_files=max_files,
+                    include_tests=bool(args.get("include_tests", False)),
+                )
+                if bool(args.get("include_sarif", False)):
+                    res["sarif"] = build_sarif_report(res)
+                ok = bool(res.get("ok", False))
+                self._record_call(
+                    transport,
+                    name,
+                    (time.perf_counter() - t0) * 1000,
+                    ok,
+                    str(res.get("summary") or ""),
+                )
+                return res, not ok
+
             raise KeyError(f"Không tìm thấy công cụ MCP '{name}'.")
 
         except Exception as exc:
@@ -664,6 +778,22 @@ class HyperionMCPCore:
                         "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
                     },
                 }
+            if pname == "auto_fix_verified":
+                lang = str(pargs.get("language") or "python")
+                text = (
+                    f"Hãy thực hiện quy trình tự vá lỗi có kiểm chứng toán học (language='{lang}'): "
+                    "1) Gọi `hyperion_find_bugs` để liệt kê toàn bộ lỗi nghiêm trọng và phản ví dụ. "
+                    "2) Gọi `hyperion_auto_patch` để tổng hợp bản vá CEGIS loại bỏ lỗi và bảo toàn đường chạy an toàn. "
+                    "3) Gọi `hyperion_verify_refactor` so sánh mã gốc và bản vá đã chọn để xác nhận hành vi trên mọi đường chạy an toàn trước khi đề xuất áp dụng."
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "description": "Quy trình tự vá lỗi CEGIS và xác minh tương đương bằng HYPERION.",
+                        "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+                    },
+                }
             return self._error_response(req_id, -32602, f"Không tìm thấy prompt '{pname}'.")
 
         if method == "resources/list":
@@ -686,6 +816,7 @@ class HyperionMCPCore:
                                         "server_name": data["server_name"],
                                         "version": data["version"],
                                         "protocol_version": data["protocol_version"],
+                                        "tool_count": data["tool_count"],
                                         "total_calls": data["total_calls"],
                                         "recent_calls": data["recent_calls"],
                                     },

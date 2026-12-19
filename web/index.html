@@ -343,6 +343,7 @@
               <button class="sub-tab" type="button" data-sub-tab="sub-testgen">Sinh Unit Test</button>
               <button class="sub-tab" type="button" data-sub-tab="sub-equiv">Kiểm chứng Refactor</button>
               <button class="sub-tab" type="button" data-sub-tab="sub-gitmcp">Kiểm chứng Git &amp; MCP</button>
+              <button class="sub-tab" type="button" data-sub-tab="sub-shield">Tự vá lỗi CEGIS &amp; Quét SARIF</button>
             </div>
           </div>
 
@@ -515,6 +516,139 @@
 
                 <h3 style="margin-top: 12px;">Nhật ký lời gọi công cụ MCP gần đây</h3>
                 <div id="mcpLogBox" class="mono-box">Chưa có lượt gọi công cụ MCP nào qua HTTP hoặc Stdio trong phiên này.</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Ngăn con 5: Tự vá lỗi CEGIS & Quét SARIF 2.1.0 -->
+          <div class="sub-view" id="sub-shield">
+            <!-- Thẻ 1 (trên, toàn chiều rộng): Tự vá lỗi đã kiểm chứng (CEGIS) -->
+            <div class="panel shield-panel">
+              <div class="panel-head">
+                <h3>Tự vá lỗi đã kiểm chứng (CEGIS)</h3>
+                <span class="badge shield-badge" id="patchProofBadge">Chưa kiểm chứng</span>
+              </div>
+
+              <div class="shield-toolbar">
+                <button class="btn btn-sm" id="btnUsePlaygroundCode" type="button">Lấy mã từ trình soạn thảo</button>
+                <select id="patchLangSelect" aria-label="Chọn ngôn ngữ tự vá lỗi">
+                  <option value="python" selected>Python</option>
+                  <option value="typescript">TypeScript / DSL</option>
+                </select>
+                <button class="btn btn-primary btn-sm" id="btnRunAutoPatch" type="button">
+                  <svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                    <path d="M9 12l2 2 4-4"></path>
+                  </svg>
+                  Tự sinh bản vá CEGIS
+                </button>
+              </div>
+
+              <div class="split-2 shield-cegis-grid">
+                <div class="shield-col">
+                  <div class="sub-label">Mã nguồn đầu vào cần tự vá</div>
+                  <textarea id="patchSourceInput" class="equiv-editor shield-editor" spellcheck="false" aria-label="Mã nguồn cần tự vá lỗi CEGIS"></textarea>
+                </div>
+
+                <div class="shield-col">
+                  <div class="sub-label">Chứng chỉ kiểm chứng &amp; tóm tắt bản vá</div>
+                  <div id="patchSummaryBox" class="mono-box shield-summary">
+                    Bấm "Tự sinh bản vá CEGIS" để tự động phát hiện lỗi, tổng hợp bản vá và chứng minh loại bỏ lỗi bằng DPLL(T).
+                  </div>
+
+                  <div class="sub-label" style="margin-top: 8px;">Khác biệt mã nguồn (Unified Diff)</div>
+                  <pre id="patchDiffViewer" class="mono-pre diff-viewer">// Chưa có bản vá. Kết quả diff có màu sẽ hiển thị tại đây.</pre>
+
+                  <div class="shield-actions">
+                    <button class="btn btn-primary btn-sm" id="btnApplyPatch" type="button" disabled>Áp dụng vào trình soạn thảo</button>
+                    <button class="btn btn-sm" id="btnCopyPatch" type="button" disabled>Sao chép mã đã vá</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Thẻ 2 (dưới, toàn chiều rộng): Phân tích chuỗi Taint liên hàm & SARIF 2.1.0 -->
+            <div class="panel shield-panel">
+              <div class="panel-head">
+                <h3>Phân tích chuỗi Taint liên hàm &amp; SARIF 2.1.0</h3>
+                <span class="badge" id="secScanStatusBadge">Sẵn sàng</span>
+              </div>
+
+              <div class="sec-toolbar-row">
+                <label class="field sec-field-target">
+                  <span>Đường dẫn mục tiêu</span>
+                  <input type="text" id="secTargetInput" value="." placeholder="Ví dụ: . hoặc hyperion" />
+                </label>
+                <label class="field sec-field-max">
+                  <span>Số tệp tối đa</span>
+                  <input type="number" id="secMaxFiles" min="10" max="200" value="60" />
+                </label>
+                <label class="chk sec-chk-tests">
+                  <input type="checkbox" id="chkSecIncludeTests" />
+                  <span>Quét cả tệp kiểm thử</span>
+                </label>
+                <div class="sec-btn-group">
+                  <button class="btn btn-primary btn-sm" id="btnRunSecScan" type="button">Quét chuỗi Taint liên hàm</button>
+                  <button class="btn btn-sm" id="btnDownloadSarif" type="button">Tải SARIF 2.1.0</button>
+                </div>
+              </div>
+
+              <div class="kpi-strip" id="secStatsStrip">
+                <div class="kpi-card">
+                  <span class="kpi-label">Hàm</span>
+                  <span class="kpi-val" id="secStatNodes">0</span>
+                </div>
+                <div class="kpi-card">
+                  <span class="kpi-label">Cạnh gọi</span>
+                  <span class="kpi-val" id="secStatEdges">0</span>
+                </div>
+                <div class="kpi-card">
+                  <span class="kpi-label">Luồng taint nhiều bước</span>
+                  <span class="kpi-val" id="secStatMultiHop">0</span>
+                </div>
+                <div class="kpi-card">
+                  <span class="kpi-label">Cảnh báo nghiêm trọng</span>
+                  <span class="kpi-val" id="secStatCritical">0</span>
+                </div>
+              </div>
+
+              <div class="cg-header">
+                <span class="sub-label" style="margin-bottom: 0;">Đồ thị gọi hàm &amp; lan truyền Taint</span>
+                <span class="cg-legend">
+                  <span><i class="dot cg-src"></i>Nguồn</span>
+                  <span><i class="dot cg-san"></i>Khử bẩn</span>
+                  <span><i class="dot cg-sink"></i>Đích Sink</span>
+                  <span><i class="dot cg-edge"></i>Cạnh thường</span>
+                </span>
+              </div>
+
+              <div id="secCallGraphWrap" class="callgraph-wrap">
+                <svg id="secCallGraphSvg" class="callgraph-svg" viewBox="0 0 820 220" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Đồ thị gọi hàm liên hàm và luồng taint">
+                  <text x="410" y="110" text-anchor="middle" dominant-baseline="middle" class="cg-empty-text">Chưa có dữ liệu đồ thị. Bấm "Quét chuỗi Taint liên hàm" để bắt đầu.</text>
+                </svg>
+              </div>
+
+              <div id="secNodeDetail" class="mono-box sec-node-detail">
+                Nhấp vào một nút hàm trên đồ thị để xem chi tiết vai trò, tham số nhiễm bẩn và số lỗi.
+              </div>
+
+              <div class="sub-label" style="margin-top: 10px;">Danh sách cảnh báo &amp; chuỗi gọi liên hàm</div>
+              <div class="table-wrap sec-findings-wrap">
+                <table class="data-table sec-findings-table" id="secFindingsTable">
+                  <thead>
+                    <tr>
+                      <th class="col-rule">Quy tắc / CWE</th>
+                      <th class="col-sev">Mức độ</th>
+                      <th class="col-loc">Vị trí</th>
+                      <th class="col-msg">Thông điệp &amp; chuỗi gọi</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td colspan="4" class="empty-msg">Chưa có dữ liệu quét bảo mật.</td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
             </div>
           </div>

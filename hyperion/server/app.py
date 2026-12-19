@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 from hyperion.analysis.abstract_interp import run_abstract_interpretation
+from hyperion.autofix import synthesize_verified_patch
 from hyperion.config import RunConfig, WEB_DIR
 from hyperion.equivalence.prover import prove_equivalence
 from hyperion.frontends.python_lifter import lift_python_source
@@ -25,6 +26,7 @@ from hyperion.mutation.engine import (
     run_mutation_testing,
 )
 from hyperion.orchestrator.coordinator import HyperionOrchestrator
+from hyperion.security import build_sarif_report, scan_project_security
 from hyperion.symbolic.engine import replay_function_trace, run_symbolic_execution
 from hyperion.testgen.generator import (
     _emit_js_suite,
@@ -570,7 +572,9 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json({"error": err}, status=code_status)
                 return
-            assert fn is not None
+            if fn is None:
+                self._send_json({"error": "Không tìm thấy hàm hợp lệ để tiêu diệt đột biến."}, status=HTTPStatus.BAD_REQUEST)
+                return
             optimize_function_ssa(fn)
             sym = run_symbolic_execution(fn, max_paths=64)
             existing = body.get("existing_vectors")
@@ -617,7 +621,9 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json({"error": err}, status=code_status)
                 return
-            assert fn is not None
+            if fn is None:
+                self._send_json({"error": "Không tìm thấy hàm hợp lệ để tua vết thực thi."}, status=HTTPStatus.BAD_REQUEST)
+                return
             optimize_function_ssa(fn)
             cfg = compute_cfg_analysis(fn)
             ai = run_abstract_interpretation(fn, cfg)
@@ -649,6 +655,94 @@ class HyperionRequestHandler(BaseHTTPRequestHandler):
             )
             status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
             self._send_json(res, status=status)
+            return
+
+        if path == "/api/auto-patch":
+            raw_code = body.get("code")
+            raw_path = body.get("file_path")
+            explicit_lang = str(body.get("language") or "").strip().lower()
+            code: Optional[str] = None
+            lang = "typescript" if explicit_lang in ("typescript", "ts", "javascript", "js") else "python"
+
+            if isinstance(raw_code, str) and raw_code.strip():
+                code = raw_code
+            elif isinstance(raw_path, str) and raw_path.strip():
+                p = Path(raw_path).resolve()
+                if not p.exists() or not p.is_file():
+                    self._send_json({"error": f"Không tìm thấy tệp mã nguồn: {raw_path}"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    code = p.read_text(encoding="utf-8", errors="replace")
+                except Exception as exc:
+                    self._send_json({"error": f"Không thể đọc tệp '{raw_path}': {exc}"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                if not explicit_lang:
+                    lang = "typescript" if p.suffix.lower() in (".ts", ".tsx", ".js", ".jsx") else "python"
+            else:
+                self._send_json({"error": "Mã nguồn đang trống và không có đường dẫn tệp (file_path) hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            try:
+                max_iterations = max(1, min(int(body.get("max_iterations", 8)), 32))
+                max_paths = max(8, min(int(body.get("max_paths", 64)), 512))
+            except (TypeError, ValueError):
+                self._send_json({"error": "Tham số max_iterations hoặc max_paths phải là số nguyên hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            fn_name_raw = body.get("fn_name")
+            res = synthesize_verified_patch(
+                code,
+                language=lang,
+                fn_name=str(fn_name_raw) if fn_name_raw else None,
+                max_iterations=max_iterations,
+                max_paths=max_paths,
+            )
+            self._send_json(res, status=HTTPStatus.OK)
+            return
+
+        if path == "/api/security-scan":
+            try:
+                max_files = max(1, min(int(body.get("max_files", 60)), 500))
+            except (TypeError, ValueError):
+                self._send_json({"error": "Tham số max_files phải là số nguyên hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            res = scan_project_security(
+                target_path=str(body.get("target_path") or "."),
+                max_files=max_files,
+                include_tests=bool(body.get("include_tests", False)),
+            )
+            if bool(body.get("include_sarif", False)):
+                res["sarif"] = build_sarif_report(res)
+            status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+            self._send_json(res, status=status)
+            return
+
+        if path == "/api/security-scan/sarif":
+            try:
+                max_files = max(1, min(int(body.get("max_files", 60)), 500))
+            except (TypeError, ValueError):
+                self._send_json({"error": "Tham số max_files phải là số nguyên hợp lệ."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            res = scan_project_security(
+                target_path=str(body.get("target_path") or "."),
+                max_files=max_files,
+                include_tests=bool(body.get("include_tests", False)),
+            )
+            if not res.get("ok"):
+                self._send_json(res, status=HTTPStatus.BAD_REQUEST)
+                return
+            sarif_doc = build_sarif_report(res)
+            raw_sarif = json.dumps(sarif_doc, ensure_ascii=False, indent=2).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/sarif+json; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="hyperion-report.sarif.json"')
+            self.send_header("Content-Length", str(len(raw_sarif)))
+            self.send_header("Cache-Control", "no-store")
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw_sarif)
+            self.wfile.flush()
             return
 
         self._send_json({"error": "Không tìm thấy đường dẫn API yêu cầu."}, status=HTTPStatus.NOT_FOUND)
